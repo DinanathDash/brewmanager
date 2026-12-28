@@ -14,19 +14,16 @@
     "hud",
     "network-client",
     "thunderstorm",
-    "command-center",
-    "notch-banner"
+    "command-center"
   ],
   "capabilityReasons": {
-    "hud": "Shows brief confirmation HUDs when Homebrew packages finish installing, upgrading, or uninstalling.",
+    "hud": "Shows brief HUD cards for available package updates and when Homebrew packages finish installing, upgrading, or uninstalling.",
     "network-client": "Runs Homebrew commands that fetch package metadata, updates, and formula or cask downloads.",
     "thunderstorm": "Lets you search installed and available Homebrew packages, inspect metadata, and run updates from Thunderstorm.",
-    "command-center": "Adds a Homebrew tile to Command Center and a menu bar update readout.",
-    "notch-banner": "Notifies you when Homebrew finds newly available package updates with quick Update all and Open actions."
+    "command-center": "Adds a Homebrew tile to Command Center and a menu bar update readout."
   },
   "surfaces": [
     "shelf-widget",
-    "live-activity",
     "settings-pane",
     "hud"
   ],

@@ -9,7 +9,7 @@ A Droplet for [Droppy](https://getdroppy.app) to manage and monitor your Homebre
 - **Shelf Widget**: Monitor pending updates at a glance in both single and notch-wrap split layouts, with `installed → current` upgrade paths and quick actions.
 - **Command Center Tile**: Compact, small, wide, and large tiles with live menu bar status and an interactive update popover.
 - **Thunderstorm (`/brew`)**: Search installed, outdated, and available packages, preview package details, and run quick commands (`brewup`, `brewrefresh`, `brew`).
-- **Live Activity & Notch Banner**: Track active Homebrew operations with elapsed progress in the notch and receive update alerts with one-click **Update all** and **Open** actions.
+- **HUD Alerts**: Receive notch HUD cards when Homebrew updates are available (with **Update all** and **Open** actions) and when installs, upgrades, or uninstalls finish.
 - **MCP Tools**: Expose package listing, outdated checks, search, info lookup, refresh, upgrade, and uninstall tools to connected AI clients.
 - **Diagnostics & Localization**: Rotating file logs with archive export in Settings and full localization across all 28 languages supported by Droppy.
 

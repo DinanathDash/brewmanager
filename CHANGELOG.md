@@ -1,6 +1,6 @@
 ## [1.1.0] - 2026-12-28
 
-- Adopted DroppyKit 1.36.0 surfaces: Command Center tile (compact, small, wide, large) with interactive update popover and live status, Thunderstorm `/brew` search/actions/previews, Live Activity elapsed progress, Notch Banner update alerts, and MCP package tools.
+- Adopted DroppyKit 1.36.0 surfaces: Command Center tile (compact, small, wide, large) with interactive update popover and live status, Thunderstorm `/brew` search/actions/previews, interactive HUD update alerts (`Update all`, `Open`), and MCP package tools.
 - Added dedicated Package Details page (`Overview`, `Caveats`, `Version & Installation`, `Dependencies`, `Dependents`, `Conflicts With`) with interactive dependency navigation and streamlined package rows.
 - Updated shelf widget composition for notch-wrap single and split layouts with upgrade paths (`installed → current`).
 - Hardened subprocess lifecycle: each command runs on its own concurrent queue, drains stdout/stderr concurrently with output caps (64 MB / 1 MB), signals process groups (`SIGTERM` -> `SIGKILL` to `-pid`) on timeout/cancellation/deactivation, and serializes mutating Homebrew commands while coalescing refreshes and bounding the detail cache (60 entries).

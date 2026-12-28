@@ -44,12 +44,10 @@ public final class BrewState: ObservableObject {
     private var packageDetailCache: [String: PackageDetail] = [:]
     private var packageDetailCacheOrder: [String] = []
 
-    public let liveActivitySubject = CurrentValueSubject<LiveActivityState?, Never>(nil)
     public let commandCenterLiveStatusSubject = CurrentValueSubject<DropletCommandCenterLiveStatus?, Never>(nil)
-    public private(set) var activeOperationLabel: String = ""
-    public private(set) var activeOperationStartedAt: Date?
 
     private let service = BrewService()
+    private let hud = BrewHUD()
     private var host: DropletHost?
     private var activeGeneration = UUID()
     private var activeTaskCancellers: [UUID: () -> Void] = [:]
@@ -60,9 +58,6 @@ public final class BrewState: ObservableObject {
     private var isMutatingHomebrew = false
     private var mutationWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
     private var lastRefreshDate: Date?
-    private var notificationCancellable: AnyCancellable?
-    private var lastNotifiedOutdatedIDs: Set<String> = []
-    private var liveActivityActive = false
 
     public var hasRefreshed: Bool {
         lastRefreshDate != nil
@@ -152,24 +147,12 @@ public final class BrewState: ObservableObject {
     public func attach(host: DropletHost) {
         self.host = host
         self.activeGeneration = UUID()
-        notificationCancellable?.cancel()
-        notificationCancellable = host.notifications.events.sink { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.handleNotificationEvent(event)
-            }
-        }
         BrewLogger.shared.info("BrewState attached to host")
     }
     
     public func detach() {
-        notificationCancellable?.cancel()
-        notificationCancellable = nil
-        host?.notifications.withdrawAll()
-        if liveActivityActive {
-            liveActivitySubject.send(nil)
-            host?.liveActivity.yield(reason: .idle)
-            liveActivityActive = false
-        }
+        hud.dismissAll(on: host)
+        hud.resetTracking()
         commandCenterLiveStatusSubject.send(nil)
         host = nil
         activeGeneration = UUID()
@@ -197,7 +180,6 @@ public final class BrewState: ObservableObject {
 
         clearActivity()
         lastRefreshDate = nil
-        lastNotifiedOutdatedIDs.removeAll()
         isLoading = false
         isUpdatingBrew = false
         isUpdatingAll = false
@@ -205,8 +187,6 @@ public final class BrewState: ObservableObject {
         isLoadingDetail = false
         updatingPackageNames.removeAll()
         installingPackages.removeAll()
-        activeOperationLabel = ""
-        activeOperationStartedAt = nil
         selectedPackageDetail = nil
         packageHistory.removeAll()
         packageDetailCache.removeAll()
@@ -216,19 +196,6 @@ public final class BrewState: ObservableObject {
         installedPackages.removeAll()
         errorMessage = nil
         BrewLogger.shared.info("BrewState detached")
-    }
-
-    private func handleNotificationEvent(_ event: DropletNotificationEvent) {
-        switch event {
-        case .opened("brew-updates"), .action("brew-updates", "open-settings"):
-            showUpdatesOnly = true
-            selectedTab = 0
-            host?.workspace.openSettings()
-        case .action("brew-updates", "update-all"):
-            Task { await upgradeAll() }
-        default:
-            break
-        }
     }
 
     private func syncLiveSurfaces() {
@@ -253,23 +220,6 @@ public final class BrewState: ObservableObject {
         }
 
         if let newLabel {
-            activeOperationLabel = newLabel
-            if activeOperationStartedAt == nil {
-                activeOperationStartedAt = Date()
-            }
-            if !liveActivityActive {
-                liveActivityActive = true
-                liveActivitySubject.send(
-                    LiveActivityState(
-                        priority: .progress,
-                        kind: .custom,
-                        accessibilityTitle: String(dropletLocalized: "Brew Manager"),
-                        accessibilityValue: { [weak self] in
-                            self?.activeOperationLabel ?? ""
-                        }
-                    )
-                )
-            }
             commandCenterLiveStatusSubject.send(
                 DropletCommandCenterLiveStatus(
                     text: newLabel,
@@ -278,13 +228,6 @@ public final class BrewState: ObservableObject {
                 )
             )
         } else {
-            activeOperationLabel = ""
-            activeOperationStartedAt = nil
-            if liveActivityActive {
-                liveActivityActive = false
-                liveActivitySubject.send(nil)
-                host?.liveActivity.yield(reason: .idle)
-            }
             let count = outdatedPackages.count
             if count > 0 {
                 let text = count == 1
@@ -307,35 +250,20 @@ public final class BrewState: ObservableObject {
     }
 
     private func notifyOutdatedIfNeeded() {
-        let currentIDs = Set(outdatedPackages.map(\.id))
-        if outdatedPackages.isEmpty {
-            lastNotifiedOutdatedIDs.removeAll()
-            host?.notifications.withdraw(id: "brew-updates")
-            return
-        }
-        guard !currentIDs.isSubset(of: lastNotifiedOutdatedIDs) else { return }
-        lastNotifiedOutdatedIDs = currentIDs
-
-        let count = outdatedPackages.count
-        let title = count == 1
-            ? String(dropletLocalized: "1 Homebrew update available")
-            : String(format: String(dropletLocalized: "%lld Homebrew updates available"), locale: Locale.current, count)
-        let previewNames = outdatedPackages.prefix(3).map(\.name).joined(separator: ", ")
-        let body = count > 3
-            ? String(format: String(dropletLocalized: "%@ +%lld more"), locale: Locale.current, previewNames, count - 3)
-            : previewNames
-        let notice = DropletNotification(
-            id: "brew-updates",
-            threadID: "brew-updates",
-            title: title,
-            body: body,
-            systemImage: "shippingbox.fill",
-            actions: [
-                DropletNotificationAction(id: "update-all", title: String(dropletLocalized: "Update all")),
-                DropletNotificationAction(id: "open-settings", title: String(dropletLocalized: "Open"))
-            ]
+        hud.notifyOutdatedIfNeeded(
+            outdatedPackages: outdatedPackages,
+            on: host,
+            onUpdateAll: { [weak self] in
+                guard let self else { return }
+                Task { await self.upgradeAll() }
+            },
+            onOpenUpdates: { [weak self] in
+                guard let self else { return }
+                self.showUpdatesOnly = true
+                self.selectedTab = 0
+                self.host?.workspace.openSettings()
+            }
         )
-        _ = host?.notifications.post(notice)
     }
 
     private var executablePath: String {
@@ -469,47 +397,9 @@ public final class BrewState: ObservableObject {
         }
     }
     
-    private func presentStatusHUD(
-        title: String,
-        message: String,
-        systemImage: String,
-        tint: Color,
-        actions: [DropletHUDAction] = []
-    ) {
-        let card = DropletHUDCard(
-            title: title,
-            message: message,
-            art: nil,
-            systemImage: systemImage,
-            tint: tint,
-            progress: nil,
-            trailingText: nil,
-            actions: actions
-        )
-        _ = host?.hud.present(DropletHUDRequest(
-            id: "brewmanager-hud",
-            duration: 4.5,
-            priority: .normal,
-            accessibilityLabel: "\(title). \(message)",
-            card: card,
-            isExpanded: true
-        ) {
-            Image(systemName: systemImage)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(tint)
-        } trailing: {
-            Text(verbatim: title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                .lineLimit(1)
-        })
-    }
-
-    private func openPackageAction(name: String, isCask: Bool) -> DropletHUDAction {
+    private func openPackageDetail(name: String, isCask: Bool) {
         let pageID = isCask ? "cask-\(name)" : "package-\(name)"
-        return DropletHUDAction(title: String(dropletLocalized: "Open"), isPrimary: true) { [weak self] in
-            self?.host?.workspace.openSettingsPage(pageID, title: name)
-        }
+        host?.workspace.openSettingsPage(pageID, title: name)
     }
 
     @discardableResult
@@ -535,20 +425,7 @@ public final class BrewState: ObservableObject {
                 self.outdatedPackages = []
                 let refreshed = await refresh(generation: gen)
                 guard gen == activeGeneration, !Task.isCancelled, refreshed else { return false }
-                let message: String
-                if targetCount == 1 {
-                    message = String(dropletLocalized: "1 package upgraded")
-                } else if targetCount > 1 {
-                    message = String(format: String(dropletLocalized: "%lld packages upgraded"), locale: Locale.current, targetCount)
-                } else {
-                    message = String(dropletLocalized: "All packages are up to date")
-                }
-                presentStatusHUD(
-                    title: String(dropletLocalized: "Updated all packages"),
-                    message: message,
-                    systemImage: "checkmark.circle.fill",
-                    tint: .green
-                )
+                hud.presentUpgradeAllSuccess(upgradedCount: targetCount, on: host)
                 return true
             }
         } catch is CancellationError {
@@ -744,13 +621,9 @@ public final class BrewState: ObservableObject {
                     guard gen == activeGeneration, !Task.isCancelled else { return false }
                 }
 
-                presentStatusHUD(
-                    title: String(format: String(dropletLocalized: "Updated %@"), locale: Locale.current, name),
-                    message: isCask ? String(dropletLocalized: "Cask upgraded") : String(dropletLocalized: "Formula upgraded"),
-                    systemImage: "checkmark.circle.fill",
-                    tint: .green,
-                    actions: [openPackageAction(name: name, isCask: isCask)]
-                )
+                hud.presentPackageUpgraded(name: name, isCask: isCask, on: host) { [weak self] in
+                    self?.openPackageDetail(name: name, isCask: isCask)
+                }
                 BrewLogger.shared.info("Successfully upgraded \(name)")
                 return true
             }
@@ -804,12 +677,7 @@ public final class BrewState: ObservableObject {
                     guard gen == activeGeneration, !Task.isCancelled else { return false }
                 }
 
-                presentStatusHUD(
-                    title: String(format: String(dropletLocalized: "Deleted %@"), locale: Locale.current, name),
-                    message: String(dropletLocalized: "Removed from Homebrew"),
-                    systemImage: "trash.fill",
-                    tint: .secondary
-                )
+                hud.presentPackageUninstalled(name: name, on: host)
                 BrewLogger.shared.info("Successfully uninstalled \(name)")
                 return true
             }
@@ -852,13 +720,9 @@ public final class BrewState: ObservableObject {
                     guard gen == activeGeneration, !Task.isCancelled else { return false }
                 }
 
-                presentStatusHUD(
-                    title: String(format: String(dropletLocalized: "Installed %@"), locale: Locale.current, name),
-                    message: String(dropletLocalized: "Ready to use"),
-                    systemImage: "checkmark.circle.fill",
-                    tint: .green,
-                    actions: [openPackageAction(name: name, isCask: isCask)]
-                )
+                hud.presentPackageInstalled(name: name, on: host) { [weak self] in
+                    self?.openPackageDetail(name: name, isCask: isCask)
+                }
                 BrewLogger.shared.info("Successfully installed \(name)")
                 return true
             }

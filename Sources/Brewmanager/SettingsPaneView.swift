@@ -48,6 +48,16 @@ struct SettingsPaneView: View {
         }
     }
 
+    private var packagesTabSelection: Binding<Int?> {
+        Binding(
+            get: { state.selectedTab },
+            set: { newValue in
+                guard let newValue else { return }
+                state.selectedTab = newValue
+            }
+        )
+    }
+
     var body: some View {
         // In harness testing where opener is nil, show package detail inline as fallback
         if opener == nil, let detail = state.selectedPackageDetail {
@@ -96,18 +106,33 @@ struct SettingsPaneView: View {
                 }
             }
                 
-            DropletSettingsSection(header: { DropletText("Packages") }) {
-                DropletSettingsCard {
-                    DropletControlRow(title: String(dropletLocalized: "Mode")) {
-                        Picker(String(dropletLocalized: "Mode"), selection: $state.selectedTab) {
-                            DropletText("Installed").tag(0)
-                            DropletText("Discover").tag(1)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                    }
+            DropletSettingsSection {
+                HStack(alignment: .center, spacing: DroppySpacing.md) {
+                    DropletText("Packages")
+                    Spacer(minLength: DroppySpacing.sm)
+                    DropletGlassTabBar(
+                        String(dropletLocalized: "Packages"),
+                        items: [
+                            DropletGlassTabBarItem(
+                                id: 0,
+                                title: String(dropletLocalized: "Installed"),
+                                systemImage: "shippingbox.fill",
+                                showsTitle: true,
+                                badge: state.outdatedPackages.isEmpty ? nil : state.outdatedPackages.count
+                            ),
+                            DropletGlassTabBarItem(
+                                id: 1,
+                                title: String(dropletLocalized: "Discover"),
+                                systemImage: "magnifyingglass",
+                                showsTitle: true
+                            )
+                        ],
+                        selection: packagesTabSelection,
+                        size: .header
+                    )
                 }
-
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } content: {
                 if state.selectedTab == 0 {
                     DropletSettingsCard {
                         DropletToggleRow(
