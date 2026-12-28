@@ -4,158 +4,192 @@ import DroppyKit
 struct ShelfWidgetView: View {
     @ObservedObject var droplet: BrewmanagerDroplet
     @ObservedObject var state: BrewState
-    let context: ShelfWidgetContext
+    let layout: ShelfWidgetLayout
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DroppySpacing.sm) {
-            if let wrap = context.notchWrap {
-                // Beside the camera: the title in the left band, the control
-                // in the right one, nothing in between, in Droppy's own wrapped row.
-                ShelfWidgetNotchWrapRow(wrap) {
-                    ViewThatFits(in: .horizontal) {
-                        headerTitle
-                        headerSymbol
-                    }
-                } trailing: {
-                    headerControl
-                }
-            } else {
-                HStack(spacing: DroppySpacing.xsm) {
-                    headerTitle
-                    Spacer(minLength: 0)
-                    if !context.isCompact {
-                        headerControl
-                    }
-                }
-            }
-
-            if context.isCompact {
-                Spacer(minLength: 0)
-                compactBody
-            } else {
-                soloBody
-                Spacer(minLength: 0)
+        ShelfWidgetScaffold(
+            "Brew Manager",
+            systemImage: "shippingbox.fill",
+            hidesHeaderWhenPaired: true,
+            contextMenuItems: { contextMenuItems }
+        ) {
+            headerTrailing
+        } content: {
+            DropletWidgetComposition {
+                singleContent
+            } split: {
+                splitContent
             }
         }
-        .padding(context.contentInsets)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .allowsHitTesting(!context.isShelfTransitioning)
-    }
-
-    private var headerSymbol: some View {
-        Image(systemName: "shippingbox.fill")
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
-    }
-
-    private var headerTitle: some View {
-        HStack(spacing: DroppySpacing.xsm) {
-            headerSymbol
-            Text("Brew Manager")
-                .font(.system(size: 12, weight: .semibold))
-                .lineLimit(1)
-                .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
+        .task(id: layout.isVisible) {
+            guard !layout.isPreview, layout.isVisible else { return }
+            await state.refreshIfNeeded()
         }
     }
 
-    private var headerControl: some View {
-        HStack(spacing: DroppySpacing.xsm) {
-            if state.isLoading || state.isUpdatingBrew {
+    @ViewBuilder
+    private var headerTrailing: some View {
+        if state.isLoading || state.isUpdatingBrew {
+            ProgressView()
+                .controlSize(.small)
+        }
+        Button {
+            Task { await state.refresh() }
+        } label: {
+            Image(systemName: "arrow.clockwise")
+        }
+        .disabled(state.isLoading || state.isUpdatingBrew)
+        .help(String(dropletLocalized: "Refresh"))
+        .accessibilityLabel(String(dropletLocalized: "Refresh"))
+    }
+
+    private var contextMenuItems: [DropletLiquidMenuItem] {
+        var items: [DropletLiquidMenuItem] = [
+            DropletLiquidMenuItem(
+                id: "refresh",
+                title: String(dropletLocalized: "Refresh"),
+                systemImage: "arrow.clockwise",
+                isEnabled: !state.isLoading && !state.isUpdatingBrew
+            ) {
+                Task { await state.refresh() }
+            }
+        ]
+        if !state.outdatedPackages.isEmpty {
+            items.append(
+                DropletLiquidMenuItem(
+                    id: "update-all",
+                    title: String(format: String(dropletLocalized: "Update all (%lld)"), locale: Locale.current, state.outdatedPackages.count),
+                    systemImage: "arrow.triangle.2.circlepath",
+                    isEnabled: !state.isUpdatingAll
+                ) {
+                    Task { await state.upgradeAll() }
+                }
+            )
+        }
+        items.append(
+            DropletLiquidMenuItem(
+                id: "open-settings",
+                title: state.outdatedPackages.isEmpty ? String(dropletLocalized: "Open Brew Manager") : String(dropletLocalized: "View updates"),
+                systemImage: "gearshape",
+                beginsGroup: true
+            ) {
+                if !state.outdatedPackages.isEmpty {
+                    state.showUpdatesOnly = true
+                }
+                droplet.host?.workspace.openSettings()
+            }
+        )
+        return items
+    }
+
+    @ViewBuilder
+    private var singleContent: some View {
+        if state.errorMessage != nil && state.installedPackages.isEmpty && state.outdatedPackages.isEmpty {
+            ShelfWidgetEmptyState(
+                "Refresh failed",
+                systemImage: "exclamationmark.triangle.fill",
+                message: state.errorMessage,
+                action: ShelfWidgetEmptyState.Action("Retry", systemImage: "arrow.clockwise") {
+                    Task { await state.refresh() }
+                }
+            )
+        } else if state.isLoading && state.installedPackages.isEmpty && state.outdatedPackages.isEmpty {
+            HStack(spacing: layout.metrics.controlSpacing) {
                 ProgressView()
                     .controlSize(.small)
+                DropletText("Checking Homebrew…")
+                    .droppyWidgetText(.secondary)
+                    .lineLimit(1)
             }
-            Button {
-                Task { await state.refresh() }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .buttonStyle(
-                DroppyWashCircleButtonStyle(
-                    diameter: context.washControlSize,
-                    tone: .neutral,
-                    usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                )
-            )
-            .help("Refresh")
-            .accessibilityLabel("Refresh")
-        }
-    }
+        } else if state.outdatedPackages.isEmpty {
+            HStack(alignment: .center, spacing: layout.metrics.controlSpacing) {
+                VStack(alignment: .leading, spacing: 2) {
+                    DropletText("All brews are updated")
+                        .droppyWidgetText(.title)
+                        .lineLimit(1)
+                    Text(verbatim: state.installedPackages.isEmpty
+                        ? String(format: String(dropletLocalized: "Version: %@"), locale: Locale.current, state.version)
+                        : String(format: String(dropletLocalized: "%lld installed · %@"), locale: Locale.current, state.installedPackages.count, state.version))
+                        .droppyWidgetText(.secondary)
+                        .lineLimit(1)
+                }
 
-    private var compactBody: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            if state.errorMessage != nil {
-                Text("Refresh failed")
-                    .font(.system(size: 16, weight: .semibold, design: .rounded))
-                    .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-            } else if state.outdatedPackages.isEmpty {
-                Text("All brews updated")
-                    .font(.system(size: 16, weight: .semibold, design: .rounded))
-                    .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-            } else {
-                Text("\(state.outdatedPackages.count) updates")
-                    .font(.system(size: 20, weight: .semibold, design: .rounded))
-                    .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-            }
-        }
-    }
+                Spacer(minLength: DroppySpacing.md)
 
-    private var soloBody: some View {
-        HStack(alignment: .bottom) {
-            VStack(alignment: .leading, spacing: DroppySpacing.xs) {
-                if state.errorMessage != nil {
-                    Text("Error loading data")
-                        .font(.system(size: 16, weight: .semibold, design: .rounded))
-                        .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                } else if state.outdatedPackages.isEmpty {
-                    Text("All brews are updated")
-                        .font(.system(size: 18, weight: .semibold, design: .rounded))
-                        .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                } else {
-                    Text("\(state.outdatedPackages.count) updates available")
-                        .font(.system(size: 20, weight: .semibold, design: .rounded))
-                        .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                    
-                    if let first = state.outdatedPackages.first {
-                        HStack(spacing: 4) {
-                            Text(first.name)
-                                .fontWeight(.medium)
-                            Text("(\(first.installedVersionString) → \(first.currentVersion))")
-                                .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
-                            if state.outdatedPackages.count > 1 {
-                                Text("+\(state.outdatedPackages.count - 1) more")
-                                    .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
-                            }
-                        }
-                        .font(.system(size: 11))
-                        .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
+                Button(String(dropletLocalized: "View details")) {
+                    state.showUpdatesOnly = false
+                    droplet.host?.workspace.openSettings()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(alignment: .bottom, spacing: layout.metrics.controlSpacing) {
+                VStack(alignment: .leading, spacing: layout.metrics.rowSpacing) {
+                    Text(verbatim: state.outdatedPackages.count == 1
+                        ? String(dropletLocalized: "1 update available")
+                        : String(format: String(dropletLocalized: "%lld updates available"), locale: Locale.current, state.outdatedPackages.count))
+                        .droppyWidgetText(.title)
+                        .lineLimit(1)
+                    ShelfWidgetRows(state.outdatedPackages, id: \.id, maximumRows: 2) { pkg in
+                        ShelfWidgetValueRow(pkg.name, value: "\(pkg.installedVersionString) → \(pkg.currentVersion)")
                     }
                 }
 
-                Text("Version: \(state.version)")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
-            }
+                Spacer(minLength: DroppySpacing.sm)
 
-            Spacer(minLength: DroppySpacing.md)
-
-            if state.isLoading || state.isUpdatingBrew {
-                ProgressView().scaleEffect(0.8)
-            } else {
-                Button("View details") {
+                Button(String(dropletLocalized: "View details")) {
                     state.showUpdatesOnly = true
-                    if let host = droplet.host {
-                        host.workspace.openSettings()
-                    }
+                    droplet.host?.workspace.openSettings()
                 }
-                .buttonStyle(
-                    DroppyWashPillButtonStyle(
-                        height: 28,
-                        tone: .neutral,
-                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                    )
-                )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var splitContent: some View {
+        if state.errorMessage != nil && state.installedPackages.isEmpty && state.outdatedPackages.isEmpty {
+            ShelfWidgetEmptyState(
+                "Refresh failed",
+                systemImage: "exclamationmark.triangle.fill",
+                action: ShelfWidgetEmptyState.Action("Retry", systemImage: "arrow.clockwise") {
+                    Task { await state.refresh() }
+                }
+            )
+        } else if state.isLoading && state.installedPackages.isEmpty && state.outdatedPackages.isEmpty {
+            VStack(alignment: .leading, spacing: layout.metrics.rowSpacing) {
+                ProgressView()
+                    .controlSize(.small)
+                DropletText("Checking brews…")
+                    .droppyWidgetText(.secondary)
+                    .lineLimit(1)
+            }
+        } else if state.outdatedPackages.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                ShelfWidgetReadout("0")
+                DropletText("All brews updated")
+                    .droppyWidgetText(.secondary)
+                    .lineLimit(1)
+                if layout.density != .tight {
+                    Text(verbatim: String(format: String(dropletLocalized: "%lld installed"), locale: Locale.current, state.installedPackages.count))
+                        .droppyWidgetText(.caption)
+                        .lineLimit(1)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                ShelfWidgetReadout("\(state.outdatedPackages.count)")
+                DropletText(state.outdatedPackages.count == 1 ? "update available" : "updates available")
+                    .droppyWidgetText(.secondary)
+                    .lineLimit(1)
+                if layout.density != .tight, let first = state.outdatedPackages.first {
+                    Text(verbatim: state.outdatedPackages.count > 1
+                        ? String(format: String(dropletLocalized: "%@ +%lld more"), locale: Locale.current, first.name, state.outdatedPackages.count - 1)
+                        : first.name)
+                        .droppyWidgetText(.caption)
+                        .lineLimit(1)
+                }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

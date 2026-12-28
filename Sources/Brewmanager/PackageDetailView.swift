@@ -20,7 +20,7 @@ struct PackageDetailHostView: View {
             if let detail {
                 PackageDetailContentView(droplet: droplet, state: state, detail: detail)
             } else {
-                DropletSettingsSection(header: { Text("Overview") }) {
+                DropletSettingsSection(header: { DropletText("Overview") }) {
                     DropletSettingsCard {
                         VStack(alignment: .leading, spacing: DroppySpacing.md) {
                             HStack {
@@ -29,7 +29,7 @@ struct PackageDetailHostView: View {
                                 Spacer()
                                 ProgressView().controlSize(.small)
                             }
-                            Text("Loading package information…")
+                            DropletText("Loading package information…")
                                 .font(.system(size: 13))
                                 .foregroundStyle(.secondary)
                         }
@@ -64,6 +64,7 @@ struct PackageDetailContentView: View {
     let detail: PackageDetail
     
     @Environment(\.dropletSettingsPageOpener) private var opener
+    @State private var isConfirmingUninstall = false
     
     private var isUpdating: Bool {
         state.updatingPackageNames.contains(detail.id) || state.installingPackages.contains(detail.id)
@@ -94,7 +95,7 @@ struct PackageDetailContentView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "chevron.left")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text(state.packageHistory.last?.displayName ?? "Back")
+                                Text(verbatim: state.packageHistory.last?.displayName ?? String(dropletLocalized: "Back"))
                                     .font(.system(size: 12, weight: .medium))
                             }
                         }
@@ -112,7 +113,7 @@ struct PackageDetailContentView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "chevron.left")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text("Packages")
+                                DropletText("Packages")
                                     .font(.system(size: 12, weight: .medium))
                             }
                         }
@@ -126,7 +127,7 @@ struct PackageDetailContentView: View {
             }
             
             // 1. Overview Card (Reverted to the clean in-card overview)
-            DropletSettingsSection(header: { Text("Overview") }) {
+            DropletSettingsSection(header: { DropletText("Overview") }) {
                 DropletSettingsCard {
                     VStack(alignment: .leading, spacing: DroppySpacing.sm) {
                         HStack(alignment: .top) {
@@ -135,7 +136,7 @@ struct PackageDetailContentView: View {
                                     .font(.system(size: 20, weight: .bold))
                                 
                                 HStack(spacing: DroppySpacing.xs) {
-                                    Text(detail.isCask ? "Cask" : "Formula")
+                                    DropletText(detail.isCask ? "Cask" : "Formula")
                                         .font(.system(size: 11, weight: .semibold))
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
@@ -153,7 +154,7 @@ struct PackageDetailContentView: View {
                             if detail.isOutdated {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.triangle.2.circlepath")
-                                    Text("Update Available")
+                                    DropletText("Update Available")
                                 }
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Color.orange)
@@ -163,7 +164,7 @@ struct PackageDetailContentView: View {
                             } else if detail.isInstalled {
                                 HStack(spacing: 4) {
                                     Image(systemName: "checkmark.circle.fill")
-                                    Text("Installed")
+                                    DropletText("Installed")
                                 }
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Color.green)
@@ -171,7 +172,7 @@ struct PackageDetailContentView: View {
                                 .padding(.vertical, 4)
                                 .background(Capsule().fill(Color.green.opacity(0.12)))
                             } else {
-                                Text("Not Installed")
+                                DropletText("Not Installed")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 8)
@@ -196,7 +197,7 @@ struct PackageDetailContentView: View {
                             if isUpdating {
                                 HStack(spacing: DroppySpacing.xsm) {
                                     ProgressView().controlSize(.small)
-                                    Text("Processing...")
+                                    DropletText("Processing...")
                                         .font(.system(size: 12))
                                         .foregroundStyle(.secondary)
                                 }
@@ -207,44 +208,52 @@ struct PackageDetailContentView: View {
                                     } label: {
                                         HStack(spacing: 4) {
                                             Image(systemName: "arrow.triangle.2.circlepath")
-                                            Text("Upgrade to \(detail.currentVersion)")
+                                            Text(verbatim: String(format: String(dropletLocalized: "Upgrade to %@"), locale: Locale.current, detail.currentVersion))
                                         }
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.regular)
+                                    .dropletSettingsButton(prominent: true)
                                 } else if !detail.isInstalled {
                                     Button {
                                         Task { await state.install(name: detail.name, isCask: detail.isCask) }
                                     } label: {
                                         HStack(spacing: 4) {
                                             Image(systemName: "arrow.down.circle.fill")
-                                            Text("Install")
+                                            DropletText("Install")
                                         }
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.regular)
+                                    .dropletSettingsButton(prominent: true)
                                 }
                                 
                                 if detail.isInstalled {
-                                    Button {
-                                        if DropletConfirmationDialog.present(
-                                            title: "Delete \(detail.displayName)?",
-                                            message: "This will run brew uninstall and cannot be undone.",
-                                            confirmTitle: "Delete",
-                                            symbol: "trash"
-                                        ) {
-                                            Task {
-                                                await state.uninstall(name: detail.name, isCask: detail.isCask)
+                                    Button(role: .destructive) {
+                                        guard !isConfirmingUninstall else { return }
+                                        isConfirmingUninstall = true
+                                        Task { @MainActor in
+                                            defer { isConfirmingUninstall = false }
+                                            let confirmed = await DropletConfirmationDialog.confirm(
+                                                title: String(format: String(dropletLocalized: "Delete %@?"), locale: Locale.current, detail.displayName),
+                                                message: String(dropletLocalized: "This will run brew uninstall and cannot be undone."),
+                                                confirmTitle: String(dropletLocalized: "Delete"),
+                                                symbol: "trash.fill",
+                                                isDestructive: true
+                                            )
+                                            guard confirmed else { return }
+                                            let uninstalled = await state.uninstall(name: detail.name, isCask: detail.isCask)
+                                            if uninstalled {
+                                                if opener != nil {
+                                                    _ = droplet.host?.workspace.goBackInSettings()
+                                                } else {
+                                                    state.closePackageDetail()
+                                                }
                                             }
                                         }
                                     } label: {
                                         HStack(spacing: 4) {
                                             Image(systemName: "trash")
-                                            Text("Uninstall")
+                                            DropletText("Uninstall")
                                         }
                                     }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.regular)
+                                    .disabled(isConfirmingUninstall)
                                 }
                             }
                         }
@@ -255,13 +264,13 @@ struct PackageDetailContentView: View {
             
             // 2. Caveats (Immediately after Overview)
             if let caveats = detail.caveats, !caveats.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                DropletSettingsSection(header: { Text("Caveats") }) {
+                DropletSettingsSection(header: { DropletText("Caveats") }) {
                     DropletSettingsCard {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(Color.orange)
-                                Text("Important notes")
+                                DropletText("Important notes")
                                     .font(.system(size: 12, weight: .semibold))
                             }
                             Text(caveats)
@@ -276,31 +285,31 @@ struct PackageDetailContentView: View {
             }
             
             // 3. Version & Installation Details Card
-            DropletSettingsSection(header: { Text("Version & Installation") }) {
+            DropletSettingsSection(header: { DropletText("Version & Installation") }) {
                 DropletSettingsCard {
                     if detail.isInstalled {
-                        DropletControlRow(title: "Installed version") {
+                        DropletControlRow(title: String(dropletLocalized: "Installed version")) {
                             Text(detail.installedVersionString)
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
                         
                         if let installedOn = detail.installedOn {
-                            DropletControlRow(title: "Installed on") {
+                            DropletControlRow(title: String(dropletLocalized: "Installed on")) {
                                 Text(installedOn)
                                     .foregroundStyle(.secondary)
                             }
                         }
                         
                         if let reason = detail.installedReason {
-                            DropletControlRow(title: "Install reason") {
+                            DropletControlRow(title: String(dropletLocalized: "Install reason")) {
                                 Text(reason)
                                     .foregroundStyle(.secondary)
                             }
                         }
                         
                         if let size = detail.installedSize {
-                            DropletControlRow(title: "Installed size") {
+                            DropletControlRow(title: String(dropletLocalized: "Installed size")) {
                                 Text(size)
                                     .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(.secondary)
@@ -308,15 +317,15 @@ struct PackageDetailContentView: View {
                         }
                     }
                     
-                    DropletControlRow(title: "Latest version") {
+                    DropletControlRow(title: String(dropletLocalized: "Latest version")) {
                         Text(detail.currentVersion)
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
                     
                     if let autoUpdates = detail.autoUpdates {
-                        DropletControlRow(title: "Auto-updates") {
-                            Text(autoUpdates ? "Yes" : "No")
+                        DropletControlRow(title: String(dropletLocalized: "Auto-updates")) {
+                            DropletText(autoUpdates ? "Yes" : "No")
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -324,10 +333,10 @@ struct PackageDetailContentView: View {
             }
             
             // 4. Information Card (Links, License)
-            DropletSettingsSection(header: { Text("Information") }) {
+            DropletSettingsSection(header: { DropletText("Information") }) {
                 DropletSettingsCard {
                     if let homepage = detail.homepage, let url = URL(string: homepage) {
-                        DropletControlRow(title: "Homepage") {
+                        DropletControlRow(title: String(dropletLocalized: "Homepage")) {
                             Button {
                                 NSWorkspace.shared.open(url)
                             } label: {
@@ -344,13 +353,13 @@ struct PackageDetailContentView: View {
                     }
                     
                     if let license = detail.license {
-                        DropletControlRow(title: "License") {
+                        DropletControlRow(title: String(dropletLocalized: "License")) {
                             Text(license)
                                 .foregroundStyle(.secondary)
                         }
                     }
                     
-                    DropletControlRow(title: "Identifier") {
+                    DropletControlRow(title: String(dropletLocalized: "Identifier")) {
                         Text(detail.name)
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -360,10 +369,10 @@ struct PackageDetailContentView: View {
             
             // 5. Dependencies
             if !detail.dependencies.isEmpty || !detail.buildDependencies.isEmpty {
-                DropletSettingsSection(header: { Text("Dependencies") }) {
+                DropletSettingsSection(header: { DropletText("Dependencies") }) {
                     DropletSettingsCard {
                         if !detail.dependencies.isEmpty {
-                            DropletControlRow(title: "Required") {
+                            DropletControlRow(title: String(dropletLocalized: "Required")) {
                                 FlowLayout(spacing: 6) {
                                     ForEach(detail.dependencies, id: \.self) { dep in
                                         Button {
@@ -379,14 +388,14 @@ struct PackageDetailContentView: View {
                                                 )
                                         }
                                         .buttonStyle(.plain)
-                                        .help("View \(dep)")
+                                        .help(String(format: String(dropletLocalized: "View %@"), locale: Locale.current, dep))
                                     }
                                 }
                             }
                         }
                         
                         if !detail.buildDependencies.isEmpty {
-                            DropletControlRow(title: "Build only") {
+                            DropletControlRow(title: String(dropletLocalized: "Build only")) {
                                 FlowLayout(spacing: 6) {
                                     ForEach(detail.buildDependencies, id: \.self) { dep in
                                         Button {
@@ -402,7 +411,7 @@ struct PackageDetailContentView: View {
                                                 )
                                         }
                                         .buttonStyle(.plain)
-                                        .help("View \(dep)")
+                                        .help(String(format: String(dropletLocalized: "View %@"), locale: Locale.current, dep))
                                     }
                                 }
                             }
@@ -413,11 +422,11 @@ struct PackageDetailContentView: View {
             
             // 6. Dependents Section (Packages that require this one)
             if !detail.isCask {
-                DropletSettingsSection(header: { Text("Dependents") }) {
+                DropletSettingsSection(header: { DropletText("Dependents") }) {
                     DropletSettingsCard {
-                        DropletControlRow(title: "Required by (installed)") {
+                        DropletControlRow(title: String(dropletLocalized: "Required by (installed)")) {
                             if detail.dependents.isEmpty {
-                                Text("No installed packages depend on this formula")
+                                DropletText("No installed packages depend on this formula")
                                     .foregroundStyle(.secondary)
                             } else {
                                 FlowLayout(spacing: 6) {
@@ -435,7 +444,7 @@ struct PackageDetailContentView: View {
                                                 )
                                         }
                                         .buttonStyle(.plain)
-                                        .help("View \(dep)")
+                                        .help(String(format: String(dropletLocalized: "View %@"), locale: Locale.current, dep))
                                     }
                                 }
                             }
@@ -446,9 +455,9 @@ struct PackageDetailContentView: View {
             
             // 7. Conflicts (if any)
             if !detail.conflictsWith.isEmpty {
-                DropletSettingsSection(header: { Text("Conflicts With") }) {
+                DropletSettingsSection(header: { DropletText("Conflicts With") }) {
                     DropletSettingsCard {
-                        DropletControlRow(title: "Conflicting formulae") {
+                        DropletControlRow(title: String(dropletLocalized: "Conflicting formulae")) {
                             Text(detail.conflictsWith.joined(separator: ", "))
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(.secondary)

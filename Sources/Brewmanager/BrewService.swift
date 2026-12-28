@@ -17,7 +17,7 @@ public struct OutdatedPackage: Decodable, Identifiable, Hashable, Sendable {
     public var isCask: Bool = false
     
     public var installedVersionString: String {
-        installedVersions.first ?? "Unknown"
+        installedVersions.first ?? String(dropletLocalized: "Unknown")
     }
     
     public var versionTransition: String {
@@ -44,6 +44,13 @@ public struct OutdatedPackage: Decodable, Identifiable, Hashable, Sendable {
         }
         self.installedVersions = (try? container.decode([String].self, forKey: .installedVersions)) ?? []
         self.currentVersion = (try? container.decode(String.self, forKey: .currentVersion)) ?? "Unknown"
+    }
+
+    init(name: String, installedVersions: [String], currentVersion: String, isCask: Bool = false) {
+        self.name = name
+        self.installedVersions = installedVersions
+        self.currentVersion = currentVersion
+        self.isCask = isCask
     }
 }
 
@@ -216,7 +223,7 @@ public struct PackageDetail: Identifiable, Sendable {
     public let installedSize: String?
     
     public var installedVersionString: String {
-        installedVersions.first ?? "None"
+        installedVersions.first ?? String(dropletLocalized: "None")
     }
     
     public var versionTransition: String {
@@ -224,10 +231,12 @@ public struct PackageDetail: Identifiable, Sendable {
     }
 }
 
-@MainActor
-public final class BrewService {
+public final class BrewService: Sendable {
+    private static let ansiRegex = try? NSRegularExpression(pattern: #"\x1b\[[0-9;]*[a-zA-Z]"#)
+
     public init() {}
     
+    @MainActor
     public func getExecutablePath(from preferences: any DropletPreferencesService) -> String {
         let setting = preferences.value(forKey: "brewExecutablePath", default: "").trimmingCharacters(in: .whitespaces)
         if !setting.isEmpty { return setting }
@@ -240,66 +249,53 @@ public final class BrewService {
     
     public func checkVersion(executable: String) async throws -> String {
         let output = try await runCommand(executable: executable, arguments: ["--version"], timeout: 10)
-        return output.components(separatedBy: .newlines).first ?? "Unknown"
+        return output.components(separatedBy: .newlines).first ?? String(dropletLocalized: "Unknown")
     }
     
     public func fetchOutdated(executable: String) async throws -> OutdatedResponse {
-        let output = try await runCommand(executable: executable, arguments: ["outdated", "--json"], timeout: 20)
-        guard let data = output.data(using: .utf8) else {
-            throw NSError(domain: "BrewService", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid UTF8"])
-        }
+        let data = try await Self.runCommandData(executable: executable, arguments: ["outdated", "--json"], timeout: 20)
         return try JSONDecoder().decode(OutdatedResponse.self, from: data)
     }
     
     public func fetchInstalled(executable: String) async throws -> InstalledResponse {
-        let output = try await runCommand(executable: executable, arguments: ["info", "--installed", "--json=v2"], timeout: 30)
-        guard let data = output.data(using: .utf8) else {
-            throw NSError(domain: "BrewService", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid UTF8"])
-        }
+        let data = try await Self.runCommandData(executable: executable, arguments: ["info", "--installed", "--json=v2"], timeout: 30)
         return try JSONDecoder().decode(InstalledResponse.self, from: data)
     }
     
     public func fetchPackageDetail(executable: String, name: String, isCask: Bool) async throws -> PackageDetail {
         let args = ["info", isCask ? "--cask" : "--formula", name, "--json=v2"]
-        let output: String
+        let data: Data
         do {
-            output = try await runCommand(executable: executable, arguments: args, timeout: 20)
+            data = try await Self.runCommandData(executable: executable, arguments: args, timeout: 20)
         } catch {
-            // Fallback without specifying kind
-            output = try await runCommand(executable: executable, arguments: ["info", name, "--json=v2"], timeout: 20)
-        }
-        
-        guard let data = output.data(using: .utf8) else {
-            throw NSError(domain: "BrewService", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid UTF8 from brew info"])
-        }
-        
-        let response = try JSONDecoder().decode(BrewInfoResponse.self, from: data)
-        
-        // Fetch dependents for formulae (installed packages depending on this one)
-        var dependents: [String] = []
-        if !isCask {
-            if let usesOutput = try? await runCommand(executable: executable, arguments: ["uses", "--installed", name], timeout: 5) {
-                dependents = usesOutput
-                    .components(separatedBy: .whitespacesAndNewlines)
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty && !$0.hasPrefix("Warning:") && !$0.hasPrefix("Error:") }
+            if error is CancellationError || Task.isCancelled || (error as NSError).code == Int(ETIMEDOUT) {
+                throw error
             }
+            // Fallback without specifying kind
+            data = try await Self.runCommandData(executable: executable, arguments: ["info", name, "--json=v2"], timeout: 20)
         }
-        
-        // Calculate installed size if installed
-        let installedSize = calculateInstalledSize(executable: executable, name: name, isCask: isCask)
-        
+
+        try Task.checkCancellation()
+        let response = try JSONDecoder().decode(BrewInfoResponse.self, from: data)
+
+        // Fetch dependents and installed size concurrently since they do not depend on each other.
+        async let dependentsTask: [String] = {
+            guard !isCask else { return [] }
+            guard let usesOutput = try? await Self.runCommand(executable: executable, arguments: ["uses", "--installed", name], timeout: 5) else {
+                return []
+            }
+            return usesOutput
+                .components(separatedBy: .whitespacesAndNewlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("Warning:") && !$0.hasPrefix("Error:") }
+        }()
+        async let installedSizeTask = Self.calculateInstalledSize(executable: executable, name: name, isCask: isCask)
+
+        let (dependents, installedSize) = await (dependentsTask, installedSizeTask)
+        try Task.checkCancellation()
+
         if isCask {
             if let cask = response.casks.first(where: { $0.token.caseInsensitiveCompare(name) == .orderedSame }) ?? response.casks.first {
-                let installedOnDate: String? = {
-                    guard let timestamp = cask.installedTime, timestamp > 0 else { return nil }
-                    let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
-                    let formatter = DateFormatter()
-                    formatter.dateStyle = .medium
-                    formatter.timeStyle = .short
-                    return formatter.string(from: date)
-                }()
-                
                 return PackageDetail(
                     name: cask.token,
                     displayName: cask.name?.first ?? cask.token,
@@ -308,7 +304,7 @@ public final class BrewService {
                     desc: cask.desc,
                     homepage: cask.homepage,
                     license: nil,
-                    currentVersion: cask.version ?? "Unknown",
+                    currentVersion: cask.version ?? String(dropletLocalized: "Unknown"),
                     installedVersions: cask.installed != nil ? [cask.installed!] : [],
                     isOutdated: cask.outdated ?? false,
                     isInstalled: cask.installed != nil,
@@ -318,8 +314,8 @@ public final class BrewService {
                     caveats: cask.caveats,
                     conflictsWith: [],
                     autoUpdates: cask.autoUpdates,
-                    installedOn: installedOnDate,
-                    installedReason: cask.installed != nil ? "Installed via Cask" : nil,
+                    installedOn: Self.formatInstalledDate(timestamp: cask.installedTime),
+                    installedReason: cask.installed != nil ? String(dropletLocalized: "Installed via Cask") : nil,
                     installedSize: installedSize
                 )
             }
@@ -331,20 +327,13 @@ public final class BrewService {
             let isInstalled = !installedVersions.isEmpty
             
             let firstInstalled = installedList.first
-            let installedOnDate: String? = {
-                guard let timestamp = firstInstalled?.time, timestamp > 0 else { return nil }
-                let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
-                let formatter = DateFormatter()
-                formatter.dateStyle = .medium
-                formatter.timeStyle = .short
-                return formatter.string(from: date)
-            }()
-            
             let installedReason: String? = {
                 guard isInstalled, let req = firstInstalled?.installedOnRequest else {
-                    return isInstalled ? "Installed" : nil
+                    return isInstalled ? String(dropletLocalized: "Installed") : nil
                 }
-                return req ? "Installed on request" : "Installed as a dependency"
+                return req
+                    ? String(dropletLocalized: "Installed on request")
+                    : String(dropletLocalized: "Installed as a dependency")
             }()
             
             return PackageDetail(
@@ -355,7 +344,7 @@ public final class BrewService {
                 desc: formula.desc,
                 homepage: formula.homepage,
                 license: formula.license,
-                currentVersion: formula.versions?.stable ?? "Unknown",
+                currentVersion: formula.versions?.stable ?? String(dropletLocalized: "Unknown"),
                 installedVersions: installedVersions,
                 isOutdated: formula.outdated ?? false,
                 isInstalled: isInstalled,
@@ -365,7 +354,7 @@ public final class BrewService {
                 caveats: formula.caveats,
                 conflictsWith: formula.conflictsWith ?? [],
                 autoUpdates: nil,
-                installedOn: installedOnDate,
+                installedOn: Self.formatInstalledDate(timestamp: firstInstalled?.time),
                 installedReason: installedReason,
                 installedSize: installedSize
             )
@@ -381,7 +370,7 @@ public final class BrewService {
                 desc: cask.desc,
                 homepage: cask.homepage,
                 license: nil,
-                currentVersion: cask.version ?? "Unknown",
+                currentVersion: cask.version ?? String(dropletLocalized: "Unknown"),
                 installedVersions: cask.installed != nil ? [cask.installed!] : [],
                 isOutdated: cask.outdated ?? false,
                 isInstalled: cask.installed != nil,
@@ -391,73 +380,77 @@ public final class BrewService {
                 caveats: cask.caveats,
                 conflictsWith: [],
                 autoUpdates: cask.autoUpdates,
-                installedOn: nil,
-                installedReason: cask.installed != nil ? "Installed via Cask" : nil,
+                installedOn: Self.formatInstalledDate(timestamp: cask.installedTime),
+                installedReason: cask.installed != nil ? String(dropletLocalized: "Installed via Cask") : nil,
                 installedSize: installedSize
             )
         }
         
-        throw NSError(domain: "BrewService", code: 404, userInfo: [NSLocalizedDescriptionKey: "Package details not found for \(name)"])
+        let notFoundMsg = String(format: String(dropletLocalized: "Package details not found for %@"), locale: Locale.current, name)
+        throw NSError(domain: "BrewService", code: 404, userInfo: [NSLocalizedDescriptionKey: notFoundMsg])
+    }
+
+    private static func formatInstalledDate(timestamp: Int?) -> String? {
+        guard let timestamp, timestamp > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(timestamp)).formatted(date: .abbreviated, time: .shortened)
     }
     
-    private func calculateInstalledSize(executable: String, name: String, isCask: Bool) -> String? {
+    private static func calculateInstalledSize(executable: String, name: String, isCask: Bool) async -> String? {
+        await Task.detached(priority: .utility) {
+            calculateInstalledSizeSync(executable: executable, name: name, isCask: isCask)
+        }.value
+    }
+
+    private static func calculateInstalledSizeSync(executable: String, name: String, isCask: Bool) -> String? {
         let basePrefix = executable.replacingOccurrences(of: "/bin/brew", with: "")
-        let folderPath: String
-        if isCask {
-            folderPath = "\(basePrefix)/Caskroom/\(name)"
-        } else {
-            folderPath = "\(basePrefix)/Cellar/\(name)"
-        }
-        
+        let folderPath = isCask ? "\(basePrefix)/Caskroom/\(name)" : "\(basePrefix)/Cellar/\(name)"
+
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: folderPath) else { return nil }
-        
+
         var totalBytes: Int64 = 0
         let folderURL = URL(fileURLWithPath: folderPath)
         let keys: [URLResourceKey] = [.fileSizeKey, .isDirectoryKey]
         if let enumerator = fileManager.enumerator(at: folderURL, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) {
             for case let fileURL as URL in enumerator {
+                if Task.isCancelled { return nil }
                 if let values = try? fileURL.resourceValues(forKeys: Set(keys)), values.isDirectory != true {
                     totalBytes += Int64(values.fileSize ?? 0)
                 }
             }
         }
-        
+
         guard totalBytes > 0 else { return nil }
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: totalBytes)
+        return totalBytes.formatted(.byteCount(style: .file))
     }
     
     public func updateBrew(executable: String) async throws {
-        _ = try await runCommand(executable: executable, arguments: ["update"])
+        _ = try await runCommand(executable: executable, arguments: ["update"], timeout: 120)
     }
     
     public func upgradeAll(executable: String) async throws {
-        _ = try await runCommand(executable: executable, arguments: ["upgrade"])
+        _ = try await runCommand(executable: executable, arguments: ["upgrade"], timeout: 600)
     }
     
     public func upgradePackage(executable: String, name: String, isCask: Bool) async throws {
         let kind = isCask ? "--cask" : "--formula"
-        _ = try await runCommand(executable: executable, arguments: ["upgrade", kind, name])
+        _ = try await runCommand(executable: executable, arguments: ["upgrade", kind, name], timeout: 300)
     }
     
     public func uninstallPackage(executable: String, name: String, isCask: Bool) async throws {
         let kind = isCask ? "--cask" : "--formula"
-        _ = try await runCommand(executable: executable, arguments: ["uninstall", kind, name])
+        _ = try await runCommand(executable: executable, arguments: ["uninstall", kind, name], timeout: 180)
     }
     
     public func installPackage(executable: String, name: String, isCask: Bool) async throws {
         let kind = isCask ? "--cask" : "--formula"
-        _ = try await runCommand(executable: executable, arguments: ["install", kind, name])
+        _ = try await runCommand(executable: executable, arguments: ["install", kind, name], timeout: 300)
     }
     
     public static func parseSearchOutput(_ output: String) -> [BrewPackage] {
         var results: [BrewPackage] = []
         var parsingCasks = false
         
-        // Strip ANSI escape codes
-        let ansiRegex = try? NSRegularExpression(pattern: #"\x1b\[[0-9;]*[a-zA-Z]"#)
         let cleanOutput: String
         if let regex = ansiRegex {
             cleanOutput = regex.stringByReplacingMatches(
@@ -510,114 +503,332 @@ public final class BrewService {
         return Self.parseSearchOutput(output)
     }
     
-    private func runCommand(executable: String, arguments: [String], timeout: TimeInterval? = nil) async throws -> String {
+    private func runCommand(executable: String, arguments: [String], timeout: TimeInterval) async throws -> String {
+        try await Self.runCommand(executable: executable, arguments: arguments, timeout: timeout)
+    }
+
+    // Constructed outside @MainActor so Foundation's background termination callback never trips actor isolation.
+    private final class ProcessLifecycle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pid: pid_t = 0
+        private var timedOutFlag = false
+        private var cancelledFlag = false
+        private var terminatedFlag = false
+        private var overflowedFlag = false
+
+        func setPID(_ pid: pid_t) {
+            lock.lock()
+            self.pid = pid
+            lock.unlock()
+        }
+
+        func markTimedOutIfRunning() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !terminatedFlag else { return false }
+            timedOutFlag = true
+            return true
+        }
+
+        func markCancelledIfRunning() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !terminatedFlag else { return false }
+            cancelledFlag = true
+            return true
+        }
+
+        func markOverflowedIfRunning() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !terminatedFlag else { return false }
+            overflowedFlag = true
+            return true
+        }
+
+        func markTerminated() {
+            lock.lock()
+            terminatedFlag = true
+            lock.unlock()
+        }
+
+        func signalGroupIfRunning(_ signal: Int32) {
+            lock.lock()
+            let shouldSignal = !terminatedFlag && pid > 0
+            let targetPID = pid
+            lock.unlock()
+            if shouldSignal {
+                BrewService.signalProcessGroup(pid: targetPID, signal: signal)
+            }
+        }
+
+        var isTimedOut: Bool { lock.lock(); defer { lock.unlock() }; return timedOutFlag }
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelledFlag }
+        var isTerminated: Bool { lock.lock(); defer { lock.unlock() }; return terminatedFlag }
+        var isOverflowed: Bool { lock.lock(); defer { lock.unlock() }; return overflowedFlag }
+    }
+
+    private final class ActiveProcessRegistry: @unchecked Sendable {
+        static let shared = ActiveProcessRegistry()
+        private let lock = NSLock()
+        private var entries: [UUID: ProcessLifecycle] = [:]
+
+        func register(_ id: UUID, lifecycle: ProcessLifecycle) {
+            lock.lock()
+            entries[id] = lifecycle
+            lock.unlock()
+        }
+
+        func unregister(_ id: UUID) {
+            lock.lock()
+            entries.removeValue(forKey: id)
+            lock.unlock()
+        }
+
+        func terminateAll() {
+            lock.lock()
+            let active = Array(entries.values)
+            lock.unlock()
+            guard !active.isEmpty else { return }
+            for lifecycle in active {
+                _ = lifecycle.markCancelledIfRunning()
+                lifecycle.signalGroupIfRunning(SIGTERM)
+            }
+            Task.detached(priority: .utility) {
+                try? await Task.sleep(for: .seconds(2))
+                for lifecycle in active where !lifecycle.isTerminated {
+                    lifecycle.signalGroupIfRunning(SIGKILL)
+                }
+            }
+        }
+    }
+
+    static func terminateAllActiveProcesses() {
+        ActiveProcessRegistry.shared.terminateAll()
+    }
+
+    private static func makeTerminationHandler(
+        lifecycle: ProcessLifecycle,
+        continuation: AsyncStream<Process.TerminationReason>.Continuation
+    ) -> @Sendable (Process) -> Void {
+        { finished in
+            finished.terminationHandler = nil
+            lifecycle.markTerminated()
+            continuation.yield(finished.terminationReason)
+            continuation.finish()
+        }
+    }
+
+    private static func signalProcessGroup(pid: pid_t, signal: Int32) {
+        guard pid > 0 else { return }
+        if Darwin.kill(-pid, signal) != 0 {
+            _ = Darwin.kill(pid, signal)
+        }
+    }
+
+    private static func readPipeToEnd(
+        _ handle: FileHandle,
+        on queue: DispatchQueue,
+        maxBytes: Int,
+        onOverflow: (@Sendable () -> Void)?
+    ) async -> Data {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                var buffer = Data()
+                var overflowTriggered = false
+                let chunkSize = 65_536
+                while true {
+                    let chunk = (try? handle.read(upToCount: chunkSize)) ?? Data()
+                    if chunk.isEmpty {
+                        break
+                    }
+                    if buffer.count < maxBytes {
+                        let remaining = maxBytes - buffer.count
+                        if chunk.count <= remaining {
+                            buffer.append(chunk)
+                        } else {
+                            buffer.append(chunk.prefix(remaining))
+                            if !overflowTriggered {
+                                overflowTriggered = true
+                                onOverflow?()
+                            }
+                        }
+                    } else if !overflowTriggered {
+                        overflowTriggered = true
+                        onOverflow?()
+                    }
+                }
+                try? handle.close()
+                continuation.resume(returning: buffer)
+            }
+        }
+    }
+
+    static func runCommand(
+        executable: String,
+        arguments: [String],
+        timeout: TimeInterval,
+        maxOutputBytes: Int = 64 * 1024 * 1024
+    ) async throws -> String {
+        let data = try await runCommandData(
+            executable: executable,
+            arguments: arguments,
+            timeout: timeout,
+            maxOutputBytes: maxOutputBytes
+        )
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func runCommandData(
+        executable: String,
+        arguments: [String],
+        timeout: TimeInterval,
+        maxOutputBytes: Int = 64 * 1024 * 1024
+    ) async throws -> Data {
+        try Task.checkCancellation()
         BrewLogger.shared.info("Executing: \(executable) \(arguments.joined(separator: " "))")
-        let isReadOnly = timeout != nil
+
+        let processID = UUID()
+        let ioQueue = DispatchQueue(
+            label: "com.brewmanager.process.\(processID.uuidString)",
+            qos: .utility,
+            attributes: .concurrent
+        )
+
+        // droppykit-lint: allow process: Brewmanager executes user-configured Homebrew commands and /usr/bin/zip for log export; each process runs on its own concurrent queue with terminationHandler, bounded streaming pipe readers, deadline SIGTERM/SIGKILL, process-group signaling, and deactivation cleanup.
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        
+
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
         process.environment = env
-        
+
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
-        
-        final class OutputBuffer: @unchecked Sendable {
-            var data = Data()
-            private let lock = NSLock()
-            func append(_ new: Data) { lock.lock(); defer { lock.unlock() }; data.append(new) }
-            func string() -> String { lock.lock(); defer { lock.unlock() }; return String(decoding: data, as: UTF8.self) }
+
+        let lifecycle = ProcessLifecycle()
+        let (exits, exitContinuation) = AsyncStream.makeStream(of: Process.TerminationReason.self)
+        process.terminationHandler = makeTerminationHandler(lifecycle: lifecycle, continuation: exitContinuation)
+
+        ActiveProcessRegistry.shared.register(processID, lifecycle: lifecycle)
+        defer {
+            ActiveProcessRegistry.shared.unregister(processID)
         }
-        
-        final class ProcessState: @unchecked Sendable {
-            var didResume = false
-            let lock = NSLock()
-        }
-        
-        return try await withTaskCancellationHandler {
-            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
-                let outData = OutputBuffer()
-                let errData = OutputBuffer()
-                
-                stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if !chunk.isEmpty {
-                        outData.append(chunk)
-                    } else {
-                        handle.readabilityHandler = nil
-                    }
-                }
-                
-                stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if !chunk.isEmpty {
-                        errData.append(chunk)
-                    } else {
-                        handle.readabilityHandler = nil
-                    }
-                }
-                
-                let state = ProcessState()
-                
-                process.terminationHandler = { p in
-                    state.lock.lock()
-                    defer { state.lock.unlock() }
-                    
-                    if state.didResume { return }
-                    state.didResume = true
-                    
-                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                    stderrPipe.fileHandleForReading.readabilityHandler = nil
-                    
-                    // Drain remaining buffered data from the pipe handles
-                    let remainingOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                    if !remainingOut.isEmpty { outData.append(remainingOut) }
-                    let remainingErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                    if !remainingErr.isEmpty { errData.append(remainingErr) }
-                    
-                    if p.terminationStatus != 0 {
-                        let errorOutput = errData.string()
-                        let outOutput = outData.string()
-                        let msg = errorOutput.isEmpty ? outOutput : errorOutput
-                        BrewLogger.shared.error("Command exited with code \(p.terminationStatus): \(msg)")
-                        continuation.resume(throwing: NSError(domain: "BrewService", code: Int(p.terminationStatus), userInfo: [NSLocalizedDescriptionKey: msg]))
-                    } else {
-                        let result = outData.string()
-                        BrewLogger.shared.debug("Command succeeded: \(arguments.first ?? "")")
-                        continuation.resume(returning: result)
-                    }
-                }
-                
-                do {
-                    try process.run()
-                } catch {
-                    state.lock.lock()
-                    defer { state.lock.unlock() }
-                    if !state.didResume {
-                        state.didResume = true
-                        BrewLogger.shared.error("Failed to run process \(executable): \(error.localizedDescription)")
+
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                ioQueue.async {
+                    do {
+                        try process.run()
+                        lifecycle.setPID(process.processIdentifier)
+                        continuation.resume()
+                    } catch {
                         continuation.resume(throwing: error)
                     }
-                    return
                 }
-                
-                if let timeout = timeout {
-                    Task {
-                        try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                        if process.isRunning {
-                            process.terminate()
+            }
+        } catch {
+            process.terminationHandler = nil
+            lifecycle.markTerminated()
+            exitContinuation.finish()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForReading.close()
+            BrewLogger.shared.error("Failed to run process \(executable): \(error.localizedDescription)")
+            throw error
+        }
+
+        // Close parent write ends immediately so EOF is delivered as soon as the process group exits.
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
+
+        let deadline = Task.detached(priority: .utility) {
+            try await Task.sleep(for: .seconds(timeout))
+            guard lifecycle.markTimedOutIfRunning() else { return }
+            lifecycle.signalGroupIfRunning(SIGTERM)
+            try await Task.sleep(for: .seconds(2))
+            if !lifecycle.isTerminated {
+                lifecycle.signalGroupIfRunning(SIGKILL)
+            }
+        }
+        defer { deadline.cancel() }
+
+        return try await withTaskCancellationHandler {
+            async let outData = readPipeToEnd(
+                stdoutPipe.fileHandleForReading,
+                on: ioQueue,
+                maxBytes: maxOutputBytes
+            ) {
+                if lifecycle.markOverflowedIfRunning() {
+                    lifecycle.signalGroupIfRunning(SIGTERM)
+                    Task.detached(priority: .utility) {
+                        try? await Task.sleep(for: .seconds(2))
+                        if !lifecycle.isTerminated {
+                            lifecycle.signalGroupIfRunning(SIGKILL)
                         }
                     }
                 }
             }
+            async let errData = readPipeToEnd(
+                stderrPipe.fileHandleForReading,
+                on: ioQueue,
+                maxBytes: 1024 * 1024,
+                onOverflow: nil
+            )
+
+            let (stdoutBytes, stderrBytes) = await (outData, errData)
+            var uncaughtSignal = false
+            for await reason in exits where reason == .uncaughtSignal {
+                uncaughtSignal = true
+            }
+
+            if Task.isCancelled || lifecycle.isCancelled {
+                throw CancellationError()
+            }
+            if lifecycle.isTimedOut {
+                let msg = String(
+                    format: String(dropletLocalized: "Command timed out after %llds"),
+                    locale: Locale.current,
+                    Int(timeout)
+                )
+                BrewLogger.shared.error(msg)
+                throw NSError(domain: "BrewService", code: Int(ETIMEDOUT), userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+            if lifecycle.isOverflowed {
+                let msg = String(dropletLocalized: "Command output exceeded memory limit.")
+                BrewLogger.shared.error(msg)
+                throw NSError(domain: "BrewService", code: Int(EFBIG), userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+            if uncaughtSignal {
+                let msg = String(dropletLocalized: "Command terminated unexpectedly")
+                BrewLogger.shared.error(msg)
+                throw NSError(domain: "BrewService", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+
+            if process.terminationStatus != 0 {
+                let errorOutput = String(decoding: stderrBytes, as: UTF8.self)
+                let outOutput = String(decoding: stdoutBytes, as: UTF8.self)
+                let msg = errorOutput.isEmpty ? outOutput : errorOutput
+                let truncated = msg.count > 2048 ? String(msg.prefix(2048)) + "…" : msg
+                BrewLogger.shared.error("Command exited with code \(process.terminationStatus): \(truncated)")
+                throw NSError(domain: "BrewService", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+
+            BrewLogger.shared.debug("Command succeeded: \(arguments.first ?? "")")
+            return stdoutBytes
         } onCancel: {
-            if isReadOnly && process.isRunning {
-                process.terminate()
+            guard lifecycle.markCancelledIfRunning() else { return }
+            lifecycle.signalGroupIfRunning(SIGTERM)
+            Task.detached(priority: .utility) {
+                try? await Task.sleep(for: .seconds(2))
+                if !lifecycle.isTerminated {
+                    lifecycle.signalGroupIfRunning(SIGKILL)
+                }
             }
         }
     }

@@ -7,16 +7,26 @@
   "category": "Productivity",
   "kit": {
     "abi": 1,
-    "minAPI": "1.22.0"
+    "minAPI": "1.36.0"
   },
-  "minAppVersion": "16.0.1",
-  "minMacOS": "26.0",
+  "minAppVersion": "17.0.0",
   "capabilities": [
     "hud",
-    "network-client"
+    "network-client",
+    "thunderstorm",
+    "command-center",
+    "notch-banner"
   ],
+  "capabilityReasons": {
+    "hud": "Shows brief confirmation HUDs when Homebrew packages finish installing, upgrading, or uninstalling.",
+    "network-client": "Runs Homebrew commands that fetch package metadata, updates, and formula or cask downloads.",
+    "thunderstorm": "Lets you search installed and available Homebrew packages, inspect metadata, and run updates from Thunderstorm.",
+    "command-center": "Adds a Homebrew tile to Command Center and a menu bar update readout.",
+    "notch-banner": "Notifies you when Homebrew finds newly available package updates with quick Update all and Open actions."
+  },
   "surfaces": [
     "shelf-widget",
+    "live-activity",
     "settings-pane",
     "hud"
   ],

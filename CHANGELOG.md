@@ -1,14 +1,11 @@
-## [1.1.0] - 2026-11-06
+## [1.1.0] - 2026-12-28
 
-- Updated shelf widget for DroppyKit 1.22.0 notch-wrap support beside the camera notch and island pill, with adjusted content height (136pt) to eliminate clipping.
-- Added dedicated Package Details settings page with top hero heading, formula/cask badges, caveats right after overview, right-aligned action buttons, and full installation metadata ("Installed on", "Install reason", and "Installed size").
-- Added interactive dependencies and dependents chip navigation with seamless back navigation stack.
-- Enabled version upgrade paths (`installed → current`) by default for all outdated packages.
-- Streamlined package list rows by removing inline update/delete buttons in favor of the detail view and clean chevron indicators.
-- Preserved active tab selection (Installed vs Discover) when navigating back from package details.
-- Fixed update state persistence so packages upgraded from the details page immediately update in memory and clear their outdated status.
-- Added rotating file logging (`~/Library/Logs/Brewmanager/brewmanager.log`) with size and age auto-purge, and non-modal log export (`panel.begin`) to avoid main thread hang warnings.
-- Compacted HUD notifications with tight padding to eliminate dead vertical space.
+- Adopted DroppyKit 1.36.0 surfaces: Command Center tile (compact, small, wide, large) with interactive update popover and live status, Thunderstorm `/brew` search/actions/previews, Live Activity elapsed progress, Notch Banner update alerts, and MCP package tools.
+- Added dedicated Package Details page (`Overview`, `Caveats`, `Version & Installation`, `Dependencies`, `Dependents`, `Conflicts With`) with interactive dependency navigation and streamlined package rows.
+- Updated shelf widget composition for notch-wrap single and split layouts with upgrade paths (`installed → current`).
+- Hardened subprocess lifecycle: each command runs on its own concurrent queue, drains stdout/stderr concurrently with output caps (64 MB / 1 MB), signals process groups (`SIGTERM` -> `SIGKILL` to `-pid`) on timeout/cancellation/deactivation, and serializes mutating Homebrew commands while coalescing refreshes and bounding the detail cache (60 entries).
+- Moved `BrewService` parsing and `BrewLogExporter` archive creation off `@MainActor`, adding atomic logger snapshots before `/usr/bin/zip` and atomic file replacement on export.
+- Localized Brew Manager across all 28 languages supported by Droppy.
 
 ## [1.0.1] - 2026-09-24
 

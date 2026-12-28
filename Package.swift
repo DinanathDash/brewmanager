@@ -12,12 +12,13 @@ let package = Package(
         .library(name: "Brewmanager", type: .dynamic, targets: ["Brewmanager"])
     ],
     dependencies: [
-        .package(url: "https://gitlab.com/droppyformac1/droppykit.git", from: "1.22.0")
+        .package(url: "https://gitlab.com/droppyformac1/droppykit.git", from: "1.36.0")
     ],
     targets: [
         .target(
             name: "Brewmanager",
-            dependencies: [.product(name: "DroppyKit", package: "droppykit")]
+            dependencies: [.product(name: "DroppyKit", package: "droppykit")],
+            exclude: ["Localizable.xcstrings"]
         ),
         .executableTarget(
             name: "BrewmanagerHarness",

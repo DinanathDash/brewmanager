@@ -10,13 +10,12 @@ struct SettingsPaneView: View {
     
     @State private var searchText = ""
     @State private var discoverSearchText = ""
+    @State private var isExportingLogs = false
     
     var filteredPackages: [InstalledPackage] {
         var pkgs = state.installedPackages
         if state.showUpdatesOnly {
-            pkgs = pkgs.filter { pkg in
-                state.outdatedPackages.contains(where: { $0.id == pkg.id })
-            }
+            pkgs = pkgs.filter { state.outdatedByID[$0.id] != nil }
         }
         let query = searchText.trimmingCharacters(in: .whitespaces)
         if !query.isEmpty {
@@ -60,46 +59,49 @@ struct SettingsPaneView: View {
 
     private var mainSettingsPane: some View {
         DropletSettingsPane {
-            DropletSettingsSection(header: { Text("Configuration") }) {
+            DropletSettingsSection(header: { DropletText("Configuration") }) {
                 DropletSettingsCard {
-                    DropletControlRow(title: "Homebrew executable") {
-                        TextField("", text: brewExecutablePathBinding, prompt: Text("Path"))
+                    DropletControlRow(title: String(dropletLocalized: "Homebrew executable")) {
+                        TextField("", text: brewExecutablePathBinding, prompt: Text(verbatim: String(dropletLocalized: "Path")))
                             .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
+                            .textFieldStyle(.plain)
+                            .dropletGlassTextField()
                             .frame(width: 250)
                     }
+                    .dropletSettingsSearchAnchor("brew-executable")
                     
-                    DropletControlRow(title: "Check for updates") {
+                    DropletControlRow(title: String(dropletLocalized: "Check for updates")) {
                         HStack(spacing: DroppySpacing.sm) {
-                            Button(state.isUpdatingBrew ? "Updating..." : (state.isUpdateSuccess ? "Updated" : "Update Homebrew")) {
+                            Button(state.isUpdatingBrew
+                                ? String(dropletLocalized: "Updating...")
+                                : (state.isUpdateSuccess ? String(dropletLocalized: "Updated") : String(dropletLocalized: "Update Homebrew"))) {
                                 Task { await state.updateBrew() }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.regular)
                             .disabled(state.isLoading || state.isUpdatingBrew || state.isUpdateSuccess)
                             
-                            Button(state.isLoading ? "Refreshing..." : (state.isRefreshSuccess ? "Refreshed" : "Refresh data now")) {
+                            Button(state.isLoading
+                                ? String(dropletLocalized: "Refreshing...")
+                                : (state.isRefreshSuccess ? String(dropletLocalized: "Refreshed") : String(dropletLocalized: "Refresh data now"))) {
                                 Task { await state.refresh() }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.regular)
                             .disabled(state.isLoading || state.isUpdatingBrew || state.isRefreshSuccess)
                         }
                     }
+                    .dropletSettingsSearchAnchor("check-updates")
                     
-                    DropletControlRow(title: "Version") {
+                    DropletControlRow(title: String(dropletLocalized: "Version")) {
                         Text(state.version)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
                 
-            DropletSettingsSection(header: { Text("Packages") }) {
+            DropletSettingsSection(header: { DropletText("Packages") }) {
                 DropletSettingsCard {
-                    DropletControlRow(title: "Mode") {
-                        Picker("Mode", selection: $state.selectedTab) {
-                            Text("Installed").tag(0)
-                            Text("Discover").tag(1)
+                    DropletControlRow(title: String(dropletLocalized: "Mode")) {
+                        Picker(String(dropletLocalized: "Mode"), selection: $state.selectedTab) {
+                            DropletText("Installed").tag(0)
+                            DropletText("Discover").tag(1)
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
@@ -109,31 +111,29 @@ struct SettingsPaneView: View {
                 if state.selectedTab == 0 {
                     DropletSettingsCard {
                         DropletToggleRow(
-                            title: "Show only updates",
+                            title: String(dropletLocalized: "Show only updates"),
                             isOn: $state.showUpdatesOnly
                         )
                         
                         if !state.outdatedPackages.isEmpty {
-                            DropletControlRow(title: "Update all (\(state.outdatedPackages.count))") {
+                            DropletControlRow(title: String(format: String(dropletLocalized: "Update all (%lld)"), locale: Locale.current, state.outdatedPackages.count)) {
                                 Button {
                                     Task { await state.upgradeAll() }
                                 } label: {
                                     if state.isUpdatingAll {
                                         HStack {
-                                            Text("Updating all...")
+                                            DropletText("Updating all...")
                                             ProgressView().controlSize(.small)
                                         }
                                     } else {
-                                        Text("Update all")
+                                        DropletText("Update all")
                                     }
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.regular)
                                 .disabled(state.isUpdatingAll)
                             }
                         }
                         
-                        SearchField(text: $searchText, placeholder: "Search...")
+                        SearchField(text: $searchText, placeholder: String(dropletLocalized: "Search..."))
                             .padding(.vertical, 4)
                     }
                     
@@ -145,16 +145,16 @@ struct SettingsPaneView: View {
                                 Spacer()
                             }
                         } else if state.installedPackages.isEmpty {
-                            Text(state.errorMessage ?? "No packages found.")
+                            Text(verbatim: state.errorMessage ?? String(dropletLocalized: "No packages found."))
                                 .foregroundStyle(.secondary)
                         } else {
                             let pkgs = filteredPackages
                             if pkgs.isEmpty {
-                                Text(state.showUpdatesOnly ? "No updates available." : "No packages match your search.")
+                                DropletText(state.showUpdatesOnly ? "No updates available." : "No packages match your search.")
                                     .foregroundStyle(.secondary)
                             } else {
                                 ForEach(pkgs) { pkg in
-                                    let outdated = state.outdatedPackages.first(where: { $0.id == pkg.id })
+                                    let outdated = state.outdatedByID[pkg.id]
                                     Button {
                                         navigateToPackage(name: pkg.name, isCask: pkg.isCask)
                                     } label: {
@@ -164,7 +164,7 @@ struct SettingsPaneView: View {
                                                     Text(pkg.name)
                                                         .font(.system(size: 14, weight: .medium))
                                                         .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                                                    Text(pkg.isCask ? "Cask" : "Formula")
+                                                    DropletText(pkg.isCask ? "Cask" : "Formula")
                                                         .font(.system(size: 10, weight: .medium))
                                                         .foregroundStyle(.secondary)
                                                 }
@@ -218,15 +218,13 @@ struct SettingsPaneView: View {
                     // Discover Tab
                     DropletSettingsCard {
                         HStack {
-                            SearchField(text: $discoverSearchText, placeholder: "Search Homebrew...", sendsWholeSearchString: true) {
+                            SearchField(text: $discoverSearchText, placeholder: String(dropletLocalized: "Search Homebrew..."), sendsWholeSearchString: true) {
                                 Task { await state.search(query: discoverSearchText) }
                             }
                                 
-                            Button(state.isSearching ? "Searching..." : "Search") {
+                            Button(state.isSearching ? String(dropletLocalized: "Searching...") : String(dropletLocalized: "Search")) {
                                 Task { await state.search(query: discoverSearchText) }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.regular)
                             .disabled(state.isSearching || discoverSearchText.isEmpty)
                         }
                     }
@@ -234,7 +232,7 @@ struct SettingsPaneView: View {
                     DropletSettingsCard {
                         let pkgs = state.searchResults
                         if pkgs.isEmpty {
-                            Text(discoverSearchText.isEmpty ? "Search for a package to install." : "No packages found.")
+                            DropletText(discoverSearchText.isEmpty ? "Search for a package to install." : "No packages found.")
                                 .foregroundStyle(.secondary)
                         } else {
                             ForEach(pkgs) { pkg in
@@ -247,7 +245,7 @@ struct SettingsPaneView: View {
                                                 Text(pkg.name)
                                                     .font(.system(size: 14, weight: .medium))
                                                     .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-                                                Text(pkg.isCask ? "Cask" : "Formula")
+                                                DropletText(pkg.isCask ? "Cask" : "Formula")
                                                     .font(.system(size: 10, weight: .medium))
                                                     .foregroundStyle(.secondary)
                                             }
@@ -263,8 +261,8 @@ struct SettingsPaneView: View {
                                         if state.installingPackages.contains(pkg.id) {
                                             ProgressView()
                                                 .controlSize(.small)
-                                        } else if state.installedPackages.contains(where: { $0.id == pkg.id }) {
-                                            Text("Installed")
+                                        } else if state.installedIDs.contains(pkg.id) {
+                                            DropletText("Installed")
                                                 .font(.system(size: 12, weight: .medium))
                                                 .foregroundStyle(Color.green.opacity(0.8))
                                         }
@@ -284,28 +282,35 @@ struct SettingsPaneView: View {
             }
             
             // Diagnostics & Logging Section
-            DropletSettingsSection(header: { Text("Diagnostics") }) {
+            DropletSettingsSection(header: { DropletText("Diagnostics") }) {
                 DropletSettingsCard {
                     DropletControlRow(
-                        title: "Activity log",
-                        infoTip: "Recent commands, outputs and error messages."
+                        title: String(dropletLocalized: "Activity log"),
+                        infoTip: String(dropletLocalized: "Recent commands, outputs and error messages.")
                     ) {
                         HStack(spacing: DroppySpacing.sm) {
-                            Button("Show in Finder") {
+                            Button(String(dropletLocalized: "Show in Finder")) {
                                 BrewLogExporter.showLogsInFinder()
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.regular)
                             
-                            Button("Export logs…") {
-                                BrewLogExporter.promptExportLogs()
+                            Button(isExportingLogs ? String(dropletLocalized: "Exporting...") : String(dropletLocalized: "Export logs…")) {
+                                guard !isExportingLogs else { return }
+                                isExportingLogs = true
+                                BrewLogExporter.promptExportLogs { _ in
+                                    Task { @MainActor in
+                                        isExportingLogs = false
+                                    }
+                                }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.regular)
+                            .disabled(isExportingLogs)
                         }
                     }
+                    .dropletSettingsSearchAnchor("activity-log")
                 }
             }
+        }
+        .task {
+            await state.refreshIfNeeded()
         }
     }
 }
@@ -332,6 +337,9 @@ struct SearchField: NSViewRepresentable {
     func updateNSView(_ nsView: NSSearchField, context: Context) {
         if nsView.stringValue != text {
             nsView.stringValue = text
+        }
+        if nsView.placeholderString != placeholder {
+            nsView.placeholderString = placeholder
         }
     }
 

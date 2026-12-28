@@ -25,14 +25,21 @@ public final class BrewmanagerDroplet: NSObject, ObservableObject, Droplet {
 
     public private(set) var host: DropletHost?
     public let state = BrewState()
+    private var stateCancellable: AnyCancellable?
 
     public func activate(host: DropletHost) throws {
         self.host = host
+        stateCancellable?.cancel()
+        stateCancellable = state.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
         state.attach(host: host)
         host.log.info("Brewmanager activated")
     }
 
     public func deactivate() {
+        stateCancellable?.cancel()
+        stateCancellable = nil
         state.detach()
         host = nil
     }
@@ -40,27 +47,25 @@ public final class BrewmanagerDroplet: NSObject, ObservableObject, Droplet {
 
 // MARK: - Shelf widget
 
-extension BrewmanagerDroplet: ShelfWidgetProviding {
+extension BrewmanagerDroplet: ShelfWidgetCompositionProviding {
     public var widgetDescriptors: [ShelfWidgetDescriptor] {
         [
             ShelfWidgetDescriptor(
                 id: "brewmanager",
-                title: "Brew Manager",
+                title: String(dropletLocalized: "Brew Manager"),
                 systemImage: "shippingbox.fill",
                 layoutTraits: ShelfWidgetLayoutTraits(
-                    preferredSoloWidth: 420,
-                    preferredPairedWidth: 210,
-                    contentHeight: .fixed(136),
-                    // Alone on a Mac with a notch or the camera island, the
-                    // header row rises into the bands beside the camera.
-                    notchWrap: ShelfWidgetNotchWrapTraits(headerHeight: 34, minimumBandWidth: 64)
-                )
+                    single: ShelfWidgetModeSize(width: 420, contentHeight: 120),
+                    split: ShelfWidgetModeSize(width: 210, contentHeight: 96),
+                    header: .standard
+                ),
+                searchKeywords: ["brew", "homebrew", "packages", "updates"]
             )
         ]
     }
 
-    public func makeWidgetView(_ id: ShelfWidgetID, context: ShelfWidgetContext) -> AnyView {
-        AnyView(ShelfWidgetView(droplet: self, state: state, context: context))
+    public func makeWidgetContent(_ id: ShelfWidgetID, layout: ShelfWidgetLayout) -> AnyView {
+        AnyView(ShelfWidgetView(droplet: self, state: state, layout: layout))
     }
 
     public func makeWidgetSettingsPopover(_ id: ShelfWidgetID) -> AnyView? { nil }
@@ -75,54 +80,61 @@ extension BrewmanagerDroplet: SettingsPaneProviding {
     
     public var settingsSearchEntries: [SettingsSearchEntry] {
         [
-            SettingsSearchEntry(title: "Homebrew executable", keywords: ["brew", "path", "executable"])
+            SettingsSearchEntry(title: String(dropletLocalized: "Homebrew executable"), keywords: ["brew", "path", "executable"], anchorID: "brew-executable"),
+            SettingsSearchEntry(title: String(dropletLocalized: "Check for updates"), keywords: ["refresh", "update", "homebrew"], anchorID: "check-updates"),
+            SettingsSearchEntry(title: String(dropletLocalized: "Activity log"), keywords: ["logs", "export", "diagnostics", "finder"], anchorID: "activity-log")
         ]
     }
 }
 
 extension BrewmanagerDroplet: SettingsPagesProviding {
-    public func makeSettingsPage(id: String, context: SettingsPaneContext) -> AnyView? {
-        BrewLogger.shared.info("makeSettingsPage called with id: \(id)")
-        let lower = id.lowercased()
-        let pkgName: String
-        let isCask: Bool
-        
+    private func resolvePackageTarget(for pageID: String) -> (name: String, isCask: Bool) {
+        let lower = pageID.lowercased()
         if lower.hasPrefix("cask:") {
-            pkgName = String(id.dropFirst("cask:".count)).trimmingCharacters(in: .whitespaces)
-            isCask = true
+            return (String(pageID.dropFirst("cask:".count)).trimmingCharacters(in: .whitespaces), true)
         } else if lower.hasPrefix("package:") {
-            pkgName = String(id.dropFirst("package:".count)).trimmingCharacters(in: .whitespaces)
-            isCask = false
+            return (String(pageID.dropFirst("package:".count)).trimmingCharacters(in: .whitespaces), false)
         } else if lower.hasPrefix("formula:") {
-            pkgName = String(id.dropFirst("formula:".count)).trimmingCharacters(in: .whitespaces)
-            isCask = false
+            return (String(pageID.dropFirst("formula:".count)).trimmingCharacters(in: .whitespaces), false)
         } else if lower.hasPrefix("cask-") {
             // Check if exact name exists as formula (e.g. formula 'cask-repair')
-            let candidate = String(id.dropFirst("cask-".count)).trimmingCharacters(in: .whitespaces)
-            if state.installedPackages.contains(where: { $0.name.caseInsensitiveCompare(id) == .orderedSame && !$0.isCask }) {
-                pkgName = id
-                isCask = false
-            } else {
-                pkgName = candidate
-                isCask = true
+            let candidate = String(pageID.dropFirst("cask-".count)).trimmingCharacters(in: .whitespaces)
+            if state.installedPackages.contains(where: { $0.name.caseInsensitiveCompare(pageID) == .orderedSame && !$0.isCask }) {
+                return (pageID, false)
             }
+            return (candidate, true)
         } else if lower.hasPrefix("package-") {
-            pkgName = String(id.dropFirst("package-".count)).trimmingCharacters(in: .whitespaces)
-            isCask = false
+            return (String(pageID.dropFirst("package-".count)).trimmingCharacters(in: .whitespaces), false)
         } else if lower.hasPrefix("formula-") {
-            pkgName = String(id.dropFirst("formula-".count)).trimmingCharacters(in: .whitespaces)
-            isCask = false
-        } else if id == "package-detail", let current = state.selectedPackageDetail {
-            pkgName = current.name
-            isCask = current.isCask
+            return (String(pageID.dropFirst("formula-".count)).trimmingCharacters(in: .whitespaces), false)
+        } else if pageID == "package-detail", let current = state.selectedPackageDetail {
+            return (current.name, current.isCask)
         } else {
-            pkgName = id.trimmingCharacters(in: .whitespaces)
-            isCask = state.installedPackages.first(where: { $0.name.caseInsensitiveCompare(pkgName) == .orderedSame })?.isCask
-                ?? state.outdatedPackages.first(where: { $0.name.caseInsensitiveCompare(pkgName) == .orderedSame })?.isCask
+            let trimmed = pageID.trimmingCharacters(in: .whitespaces)
+            let isCask = state.installedPackages.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame })?.isCask
+                ?? state.outdatedPackages.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame })?.isCask
                 ?? false
+            return (trimmed, isCask)
         }
-        
-        return AnyView(PackageDetailHostView(droplet: self, state: state, packageName: pkgName, isCask: isCask))
+    }
+
+    public func makeSettingsPage(id: String, context: SettingsPaneContext) -> AnyView? {
+        BrewLogger.shared.info("makeSettingsPage called with id: \(id)")
+        let target = resolvePackageTarget(for: id)
+        return AnyView(PackageDetailHostView(droplet: self, state: state, packageName: target.name, isCask: target.isCask))
+    }
+
+    public func makeSettingsPageToolbar(id: String, context: SettingsPaneContext) -> AnyView? {
+        let target = resolvePackageTarget(for: id)
+        guard !target.name.isEmpty else { return nil }
+        return AnyView(
+            DropletSettingsToolbarButton(String(dropletLocalized: "Refresh"), iconOnly: "arrow.clockwise") { [weak self] in
+                guard let self else { return }
+                Task {
+                    await self.state.selectPackage(name: target.name, isCask: target.isCask, forceRefresh: true)
+                }
+            }
+        )
     }
 }
 
