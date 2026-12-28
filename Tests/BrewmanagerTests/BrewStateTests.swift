@@ -4,6 +4,7 @@ import DroppyKit
 import DroppyKitHarness
 @testable import Brewmanager
 
+extension BrewmanagerRuntimeSuite {
 @MainActor
 @Suite("BrewState Management and Navigation")
 struct BrewStateTests {
@@ -38,6 +39,9 @@ struct BrewStateTests {
         #expect(state.version == "Loading...")
         #expect(state.outdatedPackages.isEmpty)
         #expect(state.installedPackages.isEmpty)
+        #expect(state.outdatedByID.isEmpty)
+        #expect(state.installedIDs.isEmpty)
+        #expect(state.hasRefreshed == false)
         #expect(state.isLoading == false)
         #expect(state.isRefreshSuccess == false)
         #expect(state.isUpdatingBrew == false)
@@ -53,6 +57,7 @@ struct BrewStateTests {
         #expect(state.selectedPackageDetail == nil)
         #expect(state.packageHistory.isEmpty)
         #expect(state.isLoadingDetail == false)
+        #expect(state.commandCenterLiveStatusSubject.value == nil)
     }
 
     @Test("Navigation stack pushes to history and pops back")
@@ -66,12 +71,10 @@ struct BrewStateTests {
         #expect(state.packageHistory.count == 1)
         #expect(state.packageHistory.first?.name == "curl")
 
-        // Pop back
         state.popPackageHistory()
         #expect(state.selectedPackageDetail?.name == "curl")
         #expect(state.packageHistory.isEmpty)
 
-        // Pop when empty closes detail view
         state.popPackageHistory()
         #expect(state.selectedPackageDetail == nil)
         #expect(state.packageHistory.isEmpty)
@@ -93,14 +96,12 @@ struct BrewStateTests {
     @Test("Fallback package detail creation for uninstalled or unresolvable package")
     func fallbackDetailCreation() async {
         let state = BrewState()
-        // Provide installed package in state
         let installedPkg = try! JSONDecoder().decode(
             InstalledPackage.self,
             from: Data(#"{"name": "mockpkg", "version": "1.4.2", "desc": "Mock description"}"#.utf8)
         )
         state.installedPackages = [installedPkg]
 
-        // Trigger selection for mockpkg where brew info will fail in test sandbox
         await state.selectPackage(name: "mockpkg", isCask: false)
 
         let detail = state.selectedPackageDetail
@@ -112,27 +113,29 @@ struct BrewStateTests {
         #expect(detail?.isInstalled == true)
         #expect(detail?.isOutdated == false)
 
-        // Verify it was cached
         let cached = state.cachedPackageDetail(name: "MOCKPKG", isCask: false)
         #expect(cached?.name == "mockpkg")
     }
 
-    @Test("Upgrading package clears outdated list immediately and updates detail")
-    func upgradeClearsOutdatedState() async {
+    @Test("Upgrading package clears updating flag on failure")
+    func upgradeClearsUpdatingFlagOnFailure() async {
+        let (host, _) = makeHarnessEnvironment()
         let state = BrewState()
+        host.preferences.setValue("/nonexistent/brew", forKey: "brewExecutablePath")
+        state.attach(host: host)
+
         let outdated = try! JSONDecoder().decode(
             OutdatedPackage.self,
             from: Data(#"{"name": "htop", "installed_versions": ["3.2.0"], "current_version": "3.3.0"}"#.utf8)
         )
         state.outdatedPackages = [outdated]
+        state.selectedPackageDetail = makeSampleDetail(name: "htop", isCask: false, isOutdated: true)
 
-        let detail = makeSampleDetail(name: "htop", isCask: false, isOutdated: true)
-        state.selectedPackageDetail = detail
-
-        // Upgrade will fail to run actual brew in sandbox, but let's test error path or in-memory state
-        // When service fails, errorMessage is set and updatingPackageNames is cleared
-        await state.upgrade(name: "htop", isCask: false)
+        let ok = await state.upgrade(name: "htop", isCask: false)
+        #expect(ok == false)
         #expect(!state.updatingPackageNames.contains("htop-formula"))
+        #expect(state.errorMessage != nil)
+        state.detach()
     }
 
     @Test("Empty search query resets search results and errors")
@@ -151,13 +154,25 @@ struct BrewStateTests {
         #expect(state.errorMessage == nil)
     }
 
-    @Test("Host attach and detach manages lifecycle")
-    func hostLifecycle() {
-        let state = BrewState()
-        let host = makeHarnessHost()
+    @Test("Host attach and detach manages lifecycle, live status, and HUD")
+    func hostLifecycle() async throws {
+        let fakeBrew = try FakeBrewCLI(
+            outdatedJSON: #"{"formulae":[{"name":"git","installed_versions":["2.45.0"],"current_version":"2.47.0"}],"casks":[]}"#,
+            installedJSON: #"{"formulae":[{"name":"git","installed":[{"version":"2.45.0"}],"version":"2.45.0"}],"casks":[]}"#
+        )
+        defer { fakeBrew.cleanup() }
 
+        let (host, recorder) = makeHarnessEnvironment()
+        host.preferences.setValue(fakeBrew.executableURL.path, forKey: "brewExecutablePath")
+
+        let state = BrewState()
         state.attach(host: host)
-        #expect(state.isLoading == true || state.version != "")
+
+        let refreshed = await state.refresh()
+        #expect(refreshed == true)
+        #expect(state.hasRefreshed == true)
+        #expect(recorder.currentHUD?.id == "brewmanager-updates-hud")
+        #expect(state.commandCenterLiveStatusSubject.value?.text == "1 update")
 
         state.isRefreshSuccess = true
         state.isUpdateSuccess = true
@@ -165,5 +180,85 @@ struct BrewStateTests {
 
         #expect(state.isRefreshSuccess == false)
         #expect(state.isUpdateSuccess == false)
+        #expect(state.hasRefreshed == false)
+        #expect(state.installedPackages.isEmpty)
+        #expect(state.outdatedPackages.isEmpty)
+        #expect(state.commandCenterLiveStatusSubject.value == nil)
+        #expect(recorder.currentHUD == nil)
     }
+
+    @Test("refreshIfNeeded skips duplicate refresh within maxAge and populates fast lookup indexes")
+    func refreshIfNeededCachingAndIndexes() async throws {
+        let fakeBrew = try FakeBrewCLI(
+            versionOutput: "Homebrew 4.4.12",
+            outdatedJSON: #"{"formulae":[{"name":"node","installed_versions":["22.0.0"],"current_version":"22.2.0"}],"casks":[{"token":"raycast","installed_versions":["1.90.0"],"current_version":"1.91.0"}]}"#,
+            installedJSON: #"{"formulae":[{"name":"node","installed":[{"version":"22.0.0"}],"version":"22.0.0","desc":"JS runtime"}],"casks":[{"token":"raycast","version":"1.90.0","desc":"Launcher"}]}"#
+        )
+        defer { fakeBrew.cleanup() }
+
+        let (host, recorder) = makeHarnessEnvironment()
+        host.preferences.setValue(fakeBrew.executableURL.path, forKey: "brewExecutablePath")
+
+        let state = BrewState()
+        state.attach(host: host)
+        defer { state.detach() }
+
+        await state.refreshIfNeeded(maxAge: 300)
+        let firstCount = fakeBrew.recordedInvocations().count
+        #expect(firstCount == 3)
+        #expect(state.version == "Homebrew 4.4.12")
+        #expect(state.installedIDs == Set(["node-formula", "raycast-cask"]))
+        #expect(state.outdatedByID.keys.sorted() == ["node-formula", "raycast-cask"])
+        #expect(state.commandCenterLiveStatusSubject.value?.text == "2 updates")
+        #expect(state.commandCenterLiveStatusSubject.value?.tintHex == "#F59E0B")
+        #expect(recorder.currentHUD?.id == "brewmanager-updates-hud")
+
+        // Second call within maxAge should be a no-op
+        await state.refreshIfNeeded(maxAge: 300)
+        #expect(fakeBrew.recordedInvocations().count == firstCount)
+    }
+
+    @Test("install, upgrade, uninstall, and upgradeAll succeed against CLI and present completion HUDs")
+    func mutationsUpdateStateAndHUD() async throws {
+        let fakeBrew = try FakeBrewCLI(
+            outdatedJSON: #"{"formulae":[{"name":"git","installed_versions":["2.45.0"],"current_version":"2.47.0"}],"casks":[]}"#,
+            installedJSON: #"{"formulae":[{"name":"git","installed":[{"version":"2.45.0"}],"version":"2.45.0","desc":"VCS"}],"casks":[]}"#,
+            infoJSON: #"{"formulae":[{"name":"wget","full_name":"homebrew/core/wget","tap":"homebrew/core","desc":"Downloader","license":"GPL-3.0","homepage":"https://gnu.org/software/wget","versions":{"stable":"1.25.0"},"installed":[{"version":"1.25.0","installed_on_request":true}]}],"casks":[]}"#,
+            searchOutput: "==> Formulae\nwget: Internet file retriever\n"
+        )
+        defer { fakeBrew.cleanup() }
+
+        let (host, recorder) = makeHarnessEnvironment()
+        host.preferences.setValue(fakeBrew.executableURL.path, forKey: "brewExecutablePath")
+
+        let state = BrewState()
+        state.attach(host: host)
+        defer { state.detach() }
+
+        await state.refresh()
+        #expect(await state.install(name: "wget", isCask: false) == true)
+        #expect(recorder.currentHUD?.id == "brewmanager-hud")
+        #expect(recorder.currentHUD?.accessibilityLabel.contains("Installed wget") == true)
+
+        #expect(await state.upgrade(name: "git", isCask: false) == true)
+        #expect(recorder.currentHUD?.accessibilityLabel.contains("Updated git") == true)
+
+        #expect(await state.uninstall(name: "wget", isCask: false) == true)
+        #expect(recorder.currentHUD?.accessibilityLabel.contains("Deleted wget") == true)
+
+        #expect(await state.upgradeAll() == true)
+        #expect(recorder.currentHUD?.accessibilityLabel.contains("Updated all packages") == true)
+
+        // Inline search and snapshot fetch must not overwrite Discover results or Settings detail selection
+        state.searchResults = [BrewPackage(name: "existing", description: nil, isCask: false)]
+        let inlineResults = try await state.searchPackagesInline(query: "wget")
+        #expect(inlineResults.map(\.name) == ["wget"])
+        #expect(state.searchResults.map(\.name) == ["existing"])
+
+        let snapshot = try await state.fetchPackageDetailSnapshot(name: "wget", isCask: false)
+        #expect(snapshot.name == "wget")
+        #expect(state.selectedPackageDetail == nil)
+        #expect(state.cachedPackageDetail(name: "wget", isCask: false)?.name == "wget")
+    }
+}
 }

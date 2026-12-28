@@ -4,6 +4,7 @@ import DroppyKit
 import DroppyKitHarness
 @testable import Brewmanager
 
+extension BrewmanagerRuntimeSuite {
 @MainActor
 @Suite("Extreme Edge Cases and Stress Tests")
 struct ExtremeEdgeCaseTests {
@@ -294,4 +295,5 @@ struct ExtremeEdgeCaseTests {
         #expect(res.casks[0].name?.isEmpty == true)
         #expect(res.casks[0].installedTime == 0)
     }
+}
 }
