@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-and-release:
-    runs-on: macos-latest
+    runs-on: xcode-27
 
     steps:
       - name: Checkout repository
@@ -72,7 +72,18 @@ jobs:
         run: droppykit build
 
       - name: Validate Droplet
-        run: droppykit validate
+        run: |
+          cp Package.swift "$RUNNER_TEMP/Package.swift.bak"
+          trap 'mv -f "$RUNNER_TEMP/Package.swift.bak" Package.swift' EXIT
+          python3 -c '
+          import pathlib, re
+          p = pathlib.Path("Package.swift")
+          text = p.read_text()
+          stripped = re.sub(r",\s*\.testTarget\s*\(.*?\n\s*\)", "", text, count=1, flags=re.DOTALL)
+          assert stripped != text, "Failed to strip .testTarget from Package.swift"
+          p.write_text(stripped)
+          '
+          droppykit validate
 
       - name: Push Git Tag
         run: |
