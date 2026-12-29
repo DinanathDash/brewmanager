@@ -10,7 +10,6 @@ struct SettingsPaneView: View {
     
     @State private var searchText = ""
     @State private var discoverSearchText = ""
-    @State private var isExportingLogs = false
     
     var filteredPackages: [InstalledPackage] {
         var pkgs = state.installedPackages
@@ -318,16 +317,10 @@ struct SettingsPaneView: View {
                                 BrewLogExporter.showLogsInFinder()
                             }
                             
-                            Button(isExportingLogs ? String(dropletLocalized: "Exporting...") : String(dropletLocalized: "Export logs…")) {
-                                guard !isExportingLogs else { return }
-                                isExportingLogs = true
-                                BrewLogExporter.promptExportLogs { _ in
-                                    Task { @MainActor in
-                                        isExportingLogs = false
-                                    }
-                                }
+                            Button(state.isExportingLogs ? String(dropletLocalized: "Exporting...") : String(dropletLocalized: "Export logs…")) {
+                                state.exportLogs()
                             }
-                            .disabled(isExportingLogs)
+                            .disabled(state.isExportingLogs)
                         }
                     }
                     .dropletSettingsSearchAnchor("activity-log")
@@ -336,6 +329,9 @@ struct SettingsPaneView: View {
         }
         .task {
             await state.refreshIfNeeded()
+        }
+        .onDisappear {
+            state.cancelPendingLogExportUI()
         }
     }
 }

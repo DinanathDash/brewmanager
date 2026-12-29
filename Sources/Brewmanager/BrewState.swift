@@ -38,6 +38,7 @@ public final class BrewState: ObservableObject {
     @Published public var selectedPackageDetail: PackageDetail? = nil
     @Published public var packageHistory: [PackageDetail] = []
     @Published public var isLoadingDetail: Bool = false
+    @Published public private(set) var isExportingLogs: Bool = false
     
     // Bounded cache for loaded package details to enable instant back/forward navigation without memory bloat.
     private static let maxDetailCacheCount = 60
@@ -48,6 +49,7 @@ public final class BrewState: ObservableObject {
 
     private let service = BrewService()
     private let hud = BrewHUD()
+    private let logExportController = BrewLogExportController()
     private var host: DropletHost?
     private var activeGeneration = UUID()
     private var activeTaskCancellers: [UUID: () -> Void] = [:]
@@ -157,6 +159,9 @@ public final class BrewState: ObservableObject {
         host = nil
         activeGeneration = UUID()
 
+        cancelLogExport()
+        BrewLogExporter.cancelPendingExports()
+
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
         activeSearchTask?.cancel()
@@ -196,6 +201,28 @@ public final class BrewState: ObservableObject {
         installedPackages.removeAll()
         errorMessage = nil
         BrewLogger.shared.info("BrewState detached")
+    }
+
+    public func exportLogs() {
+        guard !isExportingLogs, host != nil else { return }
+        logExportController.startExport(
+            isActive: { [weak self] in self?.host != nil },
+            onStateChange: { [weak self] exporting in
+                self?.isExportingLogs = exporting
+            }
+        )
+    }
+
+    public func cancelLogExport() {
+        logExportController.cancelAll { [weak self] exporting in
+            self?.isExportingLogs = exporting
+        }
+    }
+
+    func cancelPendingLogExportUI() {
+        logExportController.cancelPendingUI { [weak self] exporting in
+            self?.isExportingLogs = exporting
+        }
     }
 
     private func syncLiveSurfaces() {

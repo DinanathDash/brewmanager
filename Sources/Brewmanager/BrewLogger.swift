@@ -9,6 +9,8 @@
 import AppKit
 import DroppyKit
 import Foundation
+import os
+import UniformTypeIdentifiers
 
 public enum BrewLogLevel: String, Sendable {
     case debug = "DEBUG"
@@ -99,52 +101,61 @@ public final class BrewLogger: @unchecked Sendable {
     /// Synchronizes buffered log data and copies matching log files into `stagingDirectory` on the logger's serial queue
     /// so log rotation cannot race with archiving.
     public func snapshotLogs(from sourceDirectory: URL? = nil, to stagingDirectory: URL) async throws -> [URL] {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                let directory = sourceDirectory ?? self.logDirectory
-                if directory.standardizedFileURL == self.logDirectory.standardizedFileURL {
-                    try? self.fileHandle?.synchronize()
-                }
-                let fm = FileManager.default
-                guard fm.fileExists(atPath: directory.path) else {
-                    let msg = String(dropletLocalized: "No log directory found")
-                    continuation.resume(throwing: NSError(domain: "BrewLogExporter", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]))
-                    return
-                }
-                do {
-                    let contents = try fm.contentsOfDirectory(
-                        at: directory,
-                        includingPropertiesForKeys: nil,
-                        options: [.skipsHiddenFiles]
-                    )
-                    let logFiles = contents.filter { url in
-                        let name = url.lastPathComponent
-                        return name.hasPrefix("brewmanager") && (name.hasSuffix(".log") || name.contains(".log."))
-                    }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-
-                    guard !logFiles.isEmpty else {
-                        let msg = String(dropletLocalized: "No log files found to export.")
-                        continuation.resume(throwing: NSError(domain: "BrewLogExporter", code: 2, userInfo: [NSLocalizedDescriptionKey: msg]))
+        try Task.checkCancellation()
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async { [weak self] in
+                    guard let self, !cancelled.withLock({ $0 }) else {
+                        continuation.resume(throwing: CancellationError())
                         return
                     }
-
-                    try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-                    var stagedFiles: [URL] = []
-                    stagedFiles.reserveCapacity(logFiles.count)
-                    for file in logFiles {
-                        let dest = stagingDirectory.appendingPathComponent(file.lastPathComponent)
-                        try fm.copyItem(at: file, to: dest)
-                        stagedFiles.append(dest)
+                    let directory = sourceDirectory ?? self.logDirectory
+                    if directory.standardizedFileURL == self.logDirectory.standardizedFileURL {
+                        try? self.fileHandle?.synchronize()
                     }
-                    continuation.resume(returning: stagedFiles)
-                } catch {
-                    continuation.resume(throwing: error)
+                    let fm = FileManager.default
+                    guard fm.fileExists(atPath: directory.path) else {
+                        let msg = String(dropletLocalized: "No log directory found")
+                        continuation.resume(throwing: NSError(domain: "BrewLogExporter", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]))
+                        return
+                    }
+                    do {
+                        let contents = try fm.contentsOfDirectory(
+                            at: directory,
+                            includingPropertiesForKeys: nil,
+                            options: [.skipsHiddenFiles]
+                        )
+                        let logFiles = contents.filter { url in
+                            let name = url.lastPathComponent
+                            return name.hasPrefix("brewmanager") && (name.hasSuffix(".log") || name.contains(".log."))
+                        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+                        guard !logFiles.isEmpty else {
+                            let msg = String(dropletLocalized: "No log files found to export.")
+                            continuation.resume(throwing: NSError(domain: "BrewLogExporter", code: 2, userInfo: [NSLocalizedDescriptionKey: msg]))
+                            return
+                        }
+
+                        try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+                        var stagedFiles: [URL] = []
+                        stagedFiles.reserveCapacity(logFiles.count)
+                        for file in logFiles {
+                            if cancelled.withLock({ $0 }) {
+                                throw CancellationError()
+                            }
+                            let dest = stagingDirectory.appendingPathComponent(file.lastPathComponent)
+                            try fm.copyItem(at: file, to: dest)
+                            stagedFiles.append(dest)
+                        }
+                        continuation.resume(returning: stagedFiles)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
     }
 
@@ -282,12 +293,15 @@ public enum BrewLogExporter {
         return formatter
     }()
 
+    @MainActor private static let sharedController = BrewLogExportController()
+
     /// Exports logs into a temporary `.zip` archive completely off the main actor.
     /// Snapshots logs atomically on `BrewLogger`'s serial queue before invoking `/usr/bin/zip`.
     public static func exportLogs(
         from directory: URL = BrewLogger.defaultLogDirectory,
         date: Date = Date()
     ) async throws -> URL {
+        try Task.checkCancellation()
         let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         let uniqueSuffix = UUID().uuidString
         let stagingDir = tempRoot.appendingPathComponent("BrewManager-LogStage-\(uniqueSuffix)", isDirectory: true)
@@ -300,23 +314,51 @@ public enum BrewLogExporter {
             try? FileManager.default.removeItem(at: stagingDir)
         }
 
-        let stagedFiles = try await BrewLogger.shared.snapshotLogs(from: directory, to: stagingDir)
-        try Task.checkCancellation()
+        do {
+            let stagedFiles = try await BrewLogger.shared.snapshotLogs(from: directory, to: stagingDir)
+            try Task.checkCancellation()
 
-        _ = try await BrewService.runCommandData(
-            executable: "/usr/bin/zip",
-            arguments: ["-q", "-j", partialArchiveURL.path] + stagedFiles.map(\.path),
-            timeout: 30
-        )
+            _ = try await BrewService.runCommandData(
+                executable: "/usr/bin/zip",
+                arguments: ["-q", "-j", partialArchiveURL.path] + stagedFiles.map(\.path),
+                timeout: 30
+            )
+            try Task.checkCancellation()
 
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: partialArchiveURL.path) else {
-            let msg = String(dropletLocalized: "Zip archive could not be created.")
-            throw NSError(domain: "BrewLogExporter", code: 3, userInfo: [NSLocalizedDescriptionKey: msg])
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: partialArchiveURL.path) else {
+                let msg = String(dropletLocalized: "Zip archive could not be created.")
+                throw NSError(domain: "BrewLogExporter", code: 3, userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+
+            _ = try fm.replaceItemAt(archiveURL, withItemAt: partialArchiveURL)
+            if Task.isCancelled {
+                try? fm.removeItem(at: archiveURL)
+                throw CancellationError()
+            }
+            return archiveURL
+        } catch {
+            try? FileManager.default.removeItem(at: archiveURL)
+            throw error
         }
+    }
 
-        _ = try fm.replaceItemAt(archiveURL, withItemAt: partialArchiveURL)
-        return archiveURL
+    static func copyArchiveAtomically(from sourceURL: URL, to destinationURL: URL) throws {
+        let fm = FileManager.default
+        let siblingTemp = destinationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".\(destinationURL.lastPathComponent).tmp-\(UUID().uuidString)")
+        defer {
+            try? fm.removeItem(at: siblingTemp)
+        }
+        try fm.copyItem(at: sourceURL, to: siblingTemp)
+        _ = try fm.replaceItemAt(destinationURL, withItemAt: siblingTemp)
+    }
+
+    static func removeTemporaryArtifactOffMain(at url: URL) {
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     @MainActor
@@ -336,55 +378,153 @@ public enum BrewLogExporter {
     /// atomic destination replacement off the main actor.
     @MainActor
     public static func promptExportLogs(window: NSWindow? = nil, completion: (@Sendable (Bool) -> Void)? = nil) {
-        Task {
-            do {
-                let tempZip = try await exportLogs()
-                await MainActor.run {
-                    let panel = NSSavePanel()
-                    panel.title = String(dropletLocalized: "Export Brew Manager Logs")
-                    panel.nameFieldStringValue = tempZip.lastPathComponent
-                    panel.canCreateDirectories = true
+        sharedController.startExport(
+            window: window,
+            isActive: { true },
+            onStateChange: { _ in },
+            completion: completion
+        )
+    }
 
-                    let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { response in
-                        guard response == .OK, let destinationURL = panel.url else {
-                            Task.detached(priority: .utility) {
-                                try? FileManager.default.removeItem(at: tempZip)
+    @MainActor
+    public static func cancelPendingExports() {
+        sharedController.cancelAll(onStateChange: { _ in })
+    }
+}
+
+@MainActor
+final class BrewLogExportController {
+    private var generation: UInt64 = 0
+    private var exportTask: Task<Void, Never>?
+    private var copyTask: Task<Void, Never>?
+    private weak var savePanel: NSSavePanel?
+    private var pendingCompletion: (@Sendable (Bool) -> Void)?
+
+    func startExport(
+        window: NSWindow? = nil,
+        isActive: @escaping @MainActor () -> Bool,
+        onStateChange: @escaping @MainActor (Bool) -> Void,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        guard exportTask == nil, copyTask == nil, savePanel == nil, isActive() else {
+            completion?(false)
+            return
+        }
+
+        generation &+= 1
+        let gen = generation
+        pendingCompletion = completion
+        onStateChange(true)
+
+        exportTask = Task { @MainActor [weak self] in
+            do {
+                let tempZip = try await BrewLogExporter.exportLogs()
+                guard let self,
+                      !Task.isCancelled,
+                      self.generation == gen,
+                      isActive() else {
+                    BrewLogExporter.removeTemporaryArtifactOffMain(at: tempZip)
+                    if let self, self.generation == gen {
+                        self.finish(succeeded: false, onStateChange: onStateChange)
+                    }
+                    return
+                }
+
+                let panel = NSSavePanel()
+                panel.title = String(dropletLocalized: "Export Brew Manager Logs")
+                panel.nameFieldStringValue = tempZip.lastPathComponent
+                panel.allowedContentTypes = [.zip]
+                panel.canCreateDirectories = true
+                self.savePanel = panel
+
+                NSApp.activate(ignoringOtherApps: true)
+
+                let handleResponse: @Sendable (NSApplication.ModalResponse) -> Void = { [weak self] response in
+                    MainActor.assumeIsolated {
+                        guard let self else {
+                            BrewLogExporter.removeTemporaryArtifactOffMain(at: tempZip)
+                            return
+                        }
+                        if self.savePanel === panel {
+                            self.savePanel = nil
+                        }
+                        guard self.generation == gen, isActive() else {
+                            BrewLogExporter.removeTemporaryArtifactOffMain(at: tempZip)
+                            if self.generation == gen {
+                                self.finish(succeeded: false, onStateChange: onStateChange)
                             }
-                            completion?(false)
                             return
                         }
 
-                        Task.detached(priority: .utility) {
-                            let fm = FileManager.default
-                            let siblingTemp = destinationURL
-                                .deletingLastPathComponent()
-                                .appendingPathComponent(".\(destinationURL.lastPathComponent).tmp-\(UUID().uuidString)")
-                            defer {
-                                try? fm.removeItem(at: tempZip)
-                                try? fm.removeItem(at: siblingTemp)
-                            }
+                        guard response == .OK, let destinationURL = panel.url else {
+                            BrewLogExporter.removeTemporaryArtifactOffMain(at: tempZip)
+                            self.finish(succeeded: false, onStateChange: onStateChange)
+                            return
+                        }
+
+                        self.copyTask = Task.detached(priority: .utility) { [weak self] in
+                            defer { try? FileManager.default.removeItem(at: tempZip) }
+                            var succeeded = false
                             do {
-                                try fm.copyItem(at: tempZip, to: siblingTemp)
-                                _ = try fm.replaceItemAt(destinationURL, withItemAt: siblingTemp)
+                                try Task.checkCancellation()
+                                try BrewLogExporter.copyArchiveAtomically(from: tempZip, to: destinationURL)
                                 BrewLogger.shared.info("Exported logs successfully to \(destinationURL.path)")
-                                await MainActor.run { completion?(true) }
+                                succeeded = true
+                            } catch is CancellationError {
+                                // Cancelled when Brew Manager stopped.
                             } catch {
                                 BrewLogger.shared.error("Failed to copy exported logs: \(error.localizedDescription)")
-                                await MainActor.run { completion?(false) }
+                            }
+                            await MainActor.run { [weak self] in
+                                guard let self, self.generation == gen else { return }
+                                self.finish(succeeded: succeeded, onStateChange: onStateChange)
                             }
                         }
                     }
+                }
 
-                    if let window {
-                        panel.beginSheetModal(for: window, completionHandler: handleResponse)
-                    } else {
-                        panel.begin(completionHandler: handleResponse)
-                    }
+                if let window {
+                    panel.beginSheetModal(for: window, completionHandler: handleResponse)
+                } else {
+                    panel.begin(completionHandler: handleResponse)
                 }
             } catch {
-                BrewLogger.shared.error("Export logs failed: \(error.localizedDescription)")
-                await MainActor.run { completion?(false) }
+                guard let self, self.generation == gen else { return }
+                if !(error is CancellationError) {
+                    BrewLogger.shared.error("Export logs failed: \(error.localizedDescription)")
+                }
+                self.finish(succeeded: false, onStateChange: onStateChange)
             }
         }
+    }
+
+    func cancelAll(onStateChange: @escaping @MainActor (Bool) -> Void) {
+        generation &+= 1
+        exportTask?.cancel()
+        exportTask = nil
+        copyTask?.cancel()
+        copyTask = nil
+        let completion = pendingCompletion
+        pendingCompletion = nil
+        if let panel = savePanel {
+            savePanel = nil
+            panel.cancel(nil)
+        }
+        onStateChange(false)
+        completion?(false)
+    }
+
+    func cancelPendingUI(onStateChange: @escaping @MainActor (Bool) -> Void) {
+        guard copyTask == nil else { return }
+        cancelAll(onStateChange: onStateChange)
+    }
+
+    private func finish(succeeded: Bool, onStateChange: @MainActor (Bool) -> Void) {
+        exportTask = nil
+        copyTask = nil
+        let completion = pendingCompletion
+        pendingCompletion = nil
+        onStateChange(false)
+        completion?(succeeded)
     }
 }
