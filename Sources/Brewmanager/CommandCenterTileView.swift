@@ -115,6 +115,9 @@ struct CommandCenterTileView: View {
                             ? String(dropletLocalized: "Up to date")
                             : (outdatedCount == 1 ? String(dropletLocalized: "Update") : String(dropletLocalized: "Updates"))
                     }
+                    // A 1-row (78pt) Wide tile fits one bottom band: keep the progress bar when
+                    // available, and only fall back to a subtitle when no progress meter is shown.
+                    guard upToDateProgress == nil else { return nil }
                     if outdatedCount == 0 {
                         return installedCount > 0
                             ? String(format: String(dropletLocalized: "%lld packages up to date"), locale: Locale.current, installedCount)
