@@ -175,9 +175,10 @@ final class BrewHUD {
                 .foregroundStyle(tint)
         } trailing: {
             Text(verbatim: trailingLabel)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .medium).monospacedDigit())
                 .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
         })
     }
 }

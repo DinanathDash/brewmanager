@@ -69,8 +69,8 @@ struct CommandCenterTileView: View {
                     )
                 }
                 let headerTitle = outdatedCount > 0
-                    ? "\(String(dropletLocalized: "Brew Updates")) (\(outdatedCount))"
-                    : String(dropletLocalized: "Brew Manager")
+                    ? "\(String(dropletLocalized: "Brew")) (\(outdatedCount))"
+                    : String(dropletLocalized: "Brew")
                 let emptyText: String = {
                     if isBusy { return String(dropletLocalized: "Checking Homebrew…") }
                     if installedCount > 0 { return String(format: String(dropletLocalized: "All %lld updated"), locale: Locale.current, installedCount) }
